@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// A PNG can advertise alpha while carrying a faint rectangular matte. macOS
-// can then present it as artwork inside an additional system icon tile.
+// Keep the symbol's background and negative space transparent so macOS can
+// supply its own icon tile and other platforms can display the symbol alone.
 func TestIconHasCleanTransparency(t *testing.T) {
 	im, err := png.Decode(bytes.NewReader(Icon))
 	if err != nil {
@@ -19,7 +19,7 @@ func TestIconHasCleanTransparency(t *testing.T) {
 		t.Fatalf("icon is not square: %v", b)
 	}
 	margin := b.Dx() / 40
-	var face, opaque int
+	var opaque, transparent int
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
 			c := color.NRGBAModel.Convert(im.At(x, y)).(color.NRGBA)
@@ -27,14 +27,15 @@ func TestIconHasCleanTransparency(t *testing.T) {
 				t.Fatalf("stray alpha in transparent outer margin at (%d,%d): %d", x, y, c.A)
 			}
 			if x > b.Dx()/4 && x < 3*b.Dx()/4 && y > b.Dy()/4 && y < 3*b.Dy()/4 {
-				face++
 				if c.A == 255 {
 					opaque++
+				} else if c.A == 0 {
+					transparent++
 				}
 			}
 		}
 	}
-	if opaque != face {
-		t.Fatalf("icon face must be opaque, not a translucent matte: %d/%d pixels opaque", opaque, face)
+	if opaque == 0 || transparent == 0 {
+		t.Fatalf("icon must have an opaque symbol and transparent negative space: %d opaque, %d transparent pixels", opaque, transparent)
 	}
 }

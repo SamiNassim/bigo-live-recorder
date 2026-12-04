@@ -40,6 +40,7 @@ type application struct {
 	cancel context.CancelFunc
 
 	logo           *ui.Bitmap
+	lightLogo      *ui.Bitmap
 	avatars        map[string]*ui.Bitmap
 	avatarLoading  map[string]bool
 	avatarUsed     map[string]uint64
@@ -97,7 +98,8 @@ func newApplication(store *state.Store, log *logging.Log) *application {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &application{store: store, log: log, ctx: ctx, cancel: cancel, cfg: store.Config(), page: "streamers", status: "All statuses", priority: "All priorities", order: "Last recorded", level: "All levels", recordSelection: -1}
 	a.data, a.dataRevision = store.DataSince(0)
-	a.logo, _ = decodeThumbnail(assets.Icon, logoPixels)
+	a.logo, _ = decodeThumbnail(assets.DarkIcon, logoPixels)
+	a.lightLogo, _ = decodeThumbnail(assets.Icon, logoPixels)
 	a.avatars = make(map[string]*ui.Bitmap)
 	a.avatarLoading = make(map[string]bool)
 	a.avatarUsed = make(map[string]uint64)
@@ -443,13 +445,15 @@ func (a *application) view(c *ui.Context) {
 func (a *application) sidebar(c *ui.Context) {
 	t := c.Theme()
 	background := ui.Hex("#181b22")
+	logo := a.logo
 	if !t.Dark {
 		background = ui.Hex("#e7ebf1")
+		logo = a.lightLogo
 	}
 	ui.Column(c).Width(220).Shrink(0).Padding(20, 14).Gap(24).Background(background).Border(1, t.Border).Children(func() {
 		ui.Column(c).Padding(14, 10, 20, 10).Gap(14).Children(func() {
-			if a.logo != nil {
-				ui.Image(c, a.logo).Size(66, 66)
+			if logo != nil {
+				ui.Image(c, logo).Size(66, 66)
 			}
 			ui.Text(c, "BIGO LIVE").FontSize(18).FontWeight(700)
 			ui.Text(c, "RECORDER").FontSize(11).FontWeight(600).TextColor(t.TextMuted)

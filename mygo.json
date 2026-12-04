@@ -1,5 +1,5 @@
 {
-  "icon": "internal/assets/icon.png",
+  "icon": "internal/assets/AppIcon.icon/Assets/Light.png",
   "identifier": "app.bigo-live-recorder.desktop",
   "linux": {
     "categories": [
@@ -13,5 +13,8 @@
     "CREDITS.md",
     "LICENSE"
   ],
-  "version": "0.1.9"
+  "version": "0.1.9",
+  "macos": {
+    "icon": "internal/assets/AppIcon.icon"
+  }
 }

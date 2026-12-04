@@ -1,6 +1,9 @@
 <h1 align="center">
   <a href="https://github.com/SamiNassim/bigo-live-recorder/releases">
-    <img src="internal/assets/icon.png" alt="BIGO Live Recorder icon" width="128" height="128">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="internal/assets/AppIcon.icon/Assets/Dark.png">
+      <img src="internal/assets/AppIcon.icon/Assets/Light.png" alt="BIGO Live Recorder icon" width="128" height="128">
+    </picture>
   </a>
   <br>
   BIGO Live Recorder
@@ -375,6 +378,12 @@ go tool mygo build -platform darwin/arm64,windows/amd64,linux/amd64
 
 `go run . -preview` shows synthetic sample data with monitoring and recording
 disabled. Build artifacts are placed under `build/` and are not source files.
+
+App artwork lives in `internal/assets/AppIcon.icon/Assets/`. The app and README
+select separate light and dark artwork so the symbol stays visible against both
+backgrounds. macOS builds made with Xcode 26 or later include the Icon Composer
+document for native Dock appearances and system backgrounds. Other builds use
+`Light.png` as the packaged icon.
 
 ## Notice
 
