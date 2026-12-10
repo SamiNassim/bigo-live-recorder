@@ -7,14 +7,14 @@
       "Video"
     ]
   },
+  "macos": {
+    "icon": "internal/assets/AppIcon.icon"
+  },
   "name": "BIGO Live Recorder",
   "out": "build",
   "resources": [
     "CREDITS.md",
     "LICENSE"
   ],
-  "version": "0.1.9",
-  "macos": {
-    "icon": "internal/assets/AppIcon.icon"
-  }
+  "version": "0.2.0"
 }
