@@ -28,11 +28,11 @@ func (a *application) visibleReplayProgressChanged(previous map[string]recording
 func (a *application) recordings(c *ui.Context) {
 	t := c.Theme()
 	hasCompleted := slices.ContainsFunc(a.data.Recordings, func(r state.Recording) bool { return !r.EndedAt.IsZero() })
-	header(c, "Recordings", "Expand a recording group to see its clips or guest files.", func() {
-		if ui.Button(c, "Clear history…").Disabled(a.busy || a.preview || !hasCompleted).Clicked() {
+	a.header(c, a.tr("Recordings"), a.tr("Expand a recording group to see its clips or guest files."), func() {
+		if ui.Button(c, a.tr("Clear history…")).Disabled(a.busy || a.preview || !hasCompleted).Clicked() {
 			a.clearHistoryOpen = true
 		}
-		if ui.PrimaryButton(c, "Open recordings folder").Clicked() {
+		if ui.PrimaryButton(c, a.tr("Open recordings folder")).Clicked() {
 			a.openFolder(a.cfg.RecordingPath)
 		}
 	})
@@ -42,9 +42,9 @@ func (a *application) recordings(c *ui.Context) {
 		key := a.recordList.Item(row)
 		if key.Group {
 			group := tree.groups[key.ID]
-			return group.kind() + " · " + group.name()
+			return a.tr(group.kind()) + " · " + a.groupName(group)
 		}
-		name, _ := tree.recordingTitle(key)
+		name, _ := a.recordingTitle(tree, key)
 		return name
 	}
 	services := c.Services()
@@ -57,7 +57,7 @@ func (a *application) recordings(c *ui.Context) {
 		}
 	}
 	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Background(t.Surface).Border(1, t.Border).Radius(8).Children(func() {
-		ui.OutlineTable(c, &a.recordList, []ui.TableColumn{{Title: "Streamer", Width: 200}, {Title: "Started", Width: 150}, {Title: "Duration", Width: 90}, {Title: "Size", Width: 85}, {Title: "File", MinWidth: 140}, {Title: "", ID: "open", Width: 100, MinWidth: 100}}, tree.roots, tree.children, func(key recordingKey, col int) {
+		ui.OutlineTable(c, &a.recordList, []ui.TableColumn{{Title: a.tr("Streamer"), Width: 200}, {Title: a.tr("Started"), Width: 150}, {Title: a.tr("Duration"), Width: 90}, {Title: a.tr("Size"), Width: 85}, {Title: a.tr("File"), MinWidth: 140}, {Title: "", ID: "open", Width: 100, MinWidth: 100}}, tree.roots, tree.children, func(key recordingKey, col int) {
 			if key.Group {
 				a.recordingGroupCell(c, key, tree.groups[key.ID], col)
 				return
@@ -65,9 +65,9 @@ func (a *application) recordings(c *ui.Context) {
 			r := tree.file(key)
 			switch col {
 			case 0:
-				name, detail := tree.recordingTitle(key)
+				name, detail := a.recordingTitle(tree, key)
 				if r.ID == "replay:"+r.BroadcastID && tree.groups[r.BroadcastID].replayIsPartial() {
-					detail = "Saved replay · earlier capture"
+					detail = a.tr("Saved replay · earlier capture")
 				}
 				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Padding(7, 0).Children(func() {
 					ui.Text(c, name).FontWeight(600).SingleLine().Tooltip(name)
@@ -76,7 +76,7 @@ func (a *application) recordings(c *ui.Context) {
 					}
 				})
 			case 1:
-				ui.Text(c, timestamp(r.StartedAt)).FontSize(11)
+				ui.Text(c, a.timestamp(r.StartedAt)).FontSize(11)
 			case 2:
 				if r.ID == "replay:"+r.BroadcastID {
 					start, end := tree.replaySpan(r.BroadcastID)
@@ -93,7 +93,7 @@ func (a *application) recordings(c *ui.Context) {
 				if r.EndedAt.IsZero() {
 					label = "Recording…"
 				}
-				ui.Text(c, label).FontSize(11)
+				ui.Text(c, a.tr(label)).FontSize(11)
 			case 4:
 				file := filepath.Base(r.Path)
 				if r.Path == "" {
@@ -101,20 +101,20 @@ func (a *application) recordings(c *ui.Context) {
 				}
 				ui.Text(c, file).FontSize(11).SingleLine().Tooltip(r.Path + "\n" + r.ProcessedPath + "\n" + r.Error)
 			case 5:
-				if ui.Button(c, "Show").Clicked() {
+				if ui.Button(c, a.tr("Show")).Clicked() {
 					a.reveal(r.Path)
 				}
 			}
 		}).Grow(1).MinHeight(0).FillWidth()
-		label := fmt.Sprintf("%d files in history", len(a.data.Recordings))
+		label := a.tr("%d files in history", len(a.data.Recordings))
 		if len(tree.groups) > 0 {
 			kind := "recording groups"
 			if len(tree.groups) == 1 {
 				kind = "recording group"
 			}
-			label += fmt.Sprintf(" · %d %s", len(tree.groups), kind)
+			label += a.tr(" · %d %s", len(tree.groups), a.tr(kind))
 		}
-		ui.Text(c, label+" · clearing history never deletes files").FontSize(11).TextColor(t.TextMuted).Padding(14, 18)
+		ui.Text(c, label+a.tr(" · clearing history never deletes files")).FontSize(11).TextColor(t.TextMuted).Padding(14, 18)
 	})
 }
 
@@ -123,14 +123,14 @@ func (a *application) recordingGroupCell(c *ui.Context, key recordingKey, g reco
 	switch col {
 	case 0:
 		label := ui.Column(c).Grow(1).MinWidth(0).Gap(3).Padding(7, 0).Children(func() {
-			ui.Text(c, g.name()).FontWeight(600).SingleLine().Tooltip(g.name() + "\nBIGO ID: " + g.broadcast.StreamerID)
-			ui.Text(c, g.kind()).FontSize(11).TextColor(t.TextMuted)
+			ui.Text(c, a.groupName(g)).FontWeight(600).SingleLine().Tooltip(a.groupName(g) + "\nBIGO ID: " + g.broadcast.StreamerID)
+			ui.Text(c, a.tr(g.kind())).FontSize(11).TextColor(t.TextMuted)
 		})
 		if label.RowDoubleClicked() {
 			a.toggleRecordingGroup(key)
 		}
 	case 1:
-		ui.Text(c, timestamp(g.started)).FontSize(11)
+		ui.Text(c, a.timestamp(g.started)).FontSize(11)
 	case 2:
 		if g.files == 0 {
 			ui.Text(c, "—").FontSize(11)
@@ -148,17 +148,17 @@ func (a *application) recordingGroupCell(c *ui.Context, key recordingKey, g reco
 		} else if g.files == 0 {
 			hint = "Replay file size."
 		}
-		ui.Text(c, bytesLabel(g.bytes)).FontSize(11).Tooltip(hint)
+		ui.Text(c, bytesLabel(g.bytes)).FontSize(11).Tooltip(a.tr(hint))
 	case 4:
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Padding(7, 0).Children(func() {
-			detail := fmt.Sprintf("%d guest files", g.files)
+			detail := a.tr("%d guest files", g.files)
 			if g.broadcast.Segmented {
-				detail = fmt.Sprintf("%d clips", g.files)
+				detail = a.tr("%d clips", g.files)
 				if g.files == 1 {
-					detail = "1 clip"
+					detail = a.tr("1 clip")
 				}
 			} else if g.guests > 0 {
-				detail += fmt.Sprintf(" · %d guests", g.guests)
+				detail += a.tr(" · %d guests", g.guests)
 			}
 			if g.files == 0 {
 				detail = "Replay only"
@@ -172,13 +172,13 @@ func (a *application) recordingGroupCell(c *ui.Context, key recordingKey, g reco
 					status = "Recording · saved replay"
 				}
 			case g.broadcast.ReplayPending:
-				progressHint = detail + "\nProgress is for the current stage."
+				progressHint = detail + "\n" + a.tr("Progress is for the current stage.")
 				detail = "Creating replay…"
 				status, color = "Queued…", t.Warning
 				if p, ok := a.replayProgress[g.broadcast.ID]; ok {
-					status = p.Stage + "…"
+					status = a.tr(p.Stage) + "…"
 					if p.Percent >= 0 {
-						status = fmt.Sprintf("%s %d%%", p.Stage, p.Percent)
+						status = a.tr("%s %d%%", a.tr(p.Stage), p.Percent)
 					}
 				}
 			case g.broadcast.ReplayError != "":
@@ -195,15 +195,15 @@ func (a *application) recordingGroupCell(c *ui.Context, key recordingKey, g reco
 			if hint == "" && g.broadcast.ReplayPath != "" {
 				hint = g.replayHint()
 			}
-			ui.Text(c, detail).FontSize(12).SingleLine().Tooltip(hint)
-			ui.Text(c, status).FontSize(11).TextColor(color).SingleLine().Tooltip(hint)
+			ui.Text(c, a.tr(detail)).FontSize(12).SingleLine().Tooltip(a.tr(hint))
+			ui.Text(c, a.tr(status)).FontSize(11).TextColor(color).SingleLine().Tooltip(a.tr(hint))
 		})
 	case 5:
 		if g.broadcast.ReplayPath != "" {
-			if ui.Button(c, "Replay").Disabled(a.busy).Tooltip(g.replayHint()).Clicked() {
+			if ui.Button(c, a.tr("Replay")).Disabled(a.busy).Tooltip(a.tr(g.replayHint())).Clicked() {
 				a.work(func() error { return mygo.Shell.OpenPath(g.broadcast.ReplayPath) })
 			}
-		} else if ui.Button(c, "Folder").Disabled(g.broadcast.Directory == "").Clicked() {
+		} else if ui.Button(c, a.tr("Folder")).Disabled(g.broadcast.Directory == "").Clicked() {
 			a.openFolder(g.broadcast.Directory)
 		}
 	}
@@ -222,7 +222,7 @@ func (a *application) recordingDuration(c *ui.Context, key recordingKey, started
 			}
 		}
 	}
-	ui.Text(c, duration(d)).FontSize(11)
+	ui.Text(c, a.duration(d)).FontSize(11)
 }
 
 func (tree *recordingTree) recordingTitle(key recordingKey) (string, string) {

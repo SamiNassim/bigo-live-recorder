@@ -66,9 +66,12 @@ func (a *application) installFFmpeg() {
 		installed, err := ffmpeg.Install(ctx, func(p ffmpeg.Progress) {
 			text := p.Stage
 			if p.Received > 0 {
-				text = fmt.Sprintf("Downloading FFmpeg… %.1f MB", float64(p.Received)/(1<<20))
+				text = "Downloading FFmpeg…"
+				if p.Total <= 0 {
+					text += fmt.Sprintf(" %.1f MB", float64(p.Received)/(1<<20))
+				}
 				if p.Total > 0 {
-					text += fmt.Sprintf(" / %.1f MB", float64(p.Total)/(1<<20))
+					text += fmt.Sprintf(" %.1f / %.1f MB", float64(p.Received)/(1<<20), float64(p.Total)/(1<<20))
 				}
 			}
 			a.update(func() { a.ffmpegProgress = text })
@@ -107,31 +110,31 @@ func (a *application) installFFmpeg() {
 
 func (a *application) ffmpegDialog(c *ui.Context) {
 	ui.Modal(c, &a.ffmpegOpen, func() {
-		ui.Text(c, "Get ready to record").FontSize(22).FontWeight(600)
-		ui.Text(c, "FFmpeg is needed to save your recordings. Download it now, or install it yourself and choose Check again in Settings.").Width(450).MaxLines(4)
+		ui.Text(c, a.tr("Get ready to record")).FontSize(22).FontWeight(600)
+		ui.Text(c, a.tr("FFmpeg is needed to save your recordings. Download it now, or install it yourself and choose Check again in Settings.")).Width(450).MaxLines(4)
 		provider, sourceErr := ffmpeg.DownloadProvider()
 		if sourceErr == nil {
-			ui.Text(c, "Downloads a third-party FFmpeg build from "+provider+" and verifies its checksum. Installs only for your user account; no administrator access or PATH changes.").Width(450).FontSize(12).TextColor(c.Theme().TextMuted).MaxLines(5)
+			ui.Text(c, a.tr("Downloads a third-party FFmpeg build from %s and verifies its checksum. Installs only for your user account; no administrator access or PATH changes.", provider)).Width(450).FontSize(12).TextColor(c.Theme().TextMuted).MaxLines(5)
 		} else {
-			ui.Text(c, sourceErr.Error()).Width(450).TextColor(c.Theme().Warning).MaxLines(4)
+			ui.Text(c, a.tr(sourceErr.Error())).Width(450).TextColor(c.Theme().Warning).MaxLines(4)
 		}
 		if a.ffmpegProgress != "" {
-			ui.Text(c, a.ffmpegProgress).TextColor(c.Theme().Accent)
+			ui.Text(c, a.ffmpegProgressText()).TextColor(c.Theme().Accent)
 		}
 		if a.ffmpegError != "" {
-			ui.Text(c, a.ffmpegError).Width(450).TextColor(c.Theme().Danger).MaxLines(5)
+			ui.Text(c, a.tr(a.ffmpegError)).Width(450).TextColor(c.Theme().Danger).MaxLines(5)
 		}
 		ui.Row(c).FillWidth().Justify(ui.End).Gap(10).Children(func() {
 			if a.ffmpegInstalling {
-				if ui.Button(c, "Cancel download").Clicked() && a.ffmpegCancel != nil {
+				if ui.Button(c, a.tr("Cancel download")).Clicked() && a.ffmpegCancel != nil {
 					a.ffmpegCancel()
 				}
 				return
 			}
-			if ui.Button(c, "Later").Clicked() {
+			if ui.Button(c, a.tr("Later")).Clicked() {
 				a.ffmpegOpen = false
 			}
-			if ui.PrimaryButton(c, "Download and install").Disabled(sourceErr != nil || a.preview).Clicked() {
+			if ui.PrimaryButton(c, a.tr("Download and install")).Disabled(sourceErr != nil || a.preview).Clicked() {
 				a.installFFmpeg()
 			}
 		})

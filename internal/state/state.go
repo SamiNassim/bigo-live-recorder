@@ -18,6 +18,7 @@ import (
 type Config struct {
 	Window                  Window         `json:"window"`
 	Theme                   string         `json:"theme"`
+	Language                string         `json:"language,omitempty"`
 	RecordingPath           string         `json:"recording_path"`
 	FFmpegPath              string         `json:"ffmpeg_path,omitempty"`
 	Cookie                  string         `json:"bigo_cookie,omitempty"`
@@ -148,6 +149,9 @@ func Defaults() Config {
 }
 
 func (c Config) Validate() error {
+	if c.Language != "" && c.Language != "en" && c.Language != "zh" {
+		return errors.New("choose Automatic, English, or Chinese for the interface language")
+	}
 	if err := c.Proxy.Validate(); err != nil {
 		return err
 	}

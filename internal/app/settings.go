@@ -58,6 +58,7 @@ func (a *application) saveSettings(cfg state.Config) error {
 		a.loadNumbers()
 		a.ffmpeg = ffmpegErr == nil
 		a.toasts = append(a.toasts, "Settings saved")
+		a.applyLanguage()
 		if source := mygo.ThemeSource(cfg.Theme); source != mygo.Theme.Source() {
 			mygo.Theme.SetSource(source)
 		}

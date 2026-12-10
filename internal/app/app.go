@@ -59,6 +59,9 @@ type application struct {
 	recordRows     tableCache[state.Recording]
 	recordTree     recordingTree
 
+	language           string
+	preferredLanguages []string
+
 	page                           string
 	query, status, priority, order string
 	logQuery, level                string
@@ -97,6 +100,7 @@ type application struct {
 func newApplication(store *state.Store, log *logging.Log) *application {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &application{store: store, log: log, ctx: ctx, cancel: cancel, cfg: store.Config(), page: "streamers", status: "All statuses", priority: "All priorities", order: "Last recorded", level: "All levels", recordSelection: -1}
+	a.language = resolveLanguage(a.cfg.Language, nil)
 	a.data, a.dataRevision = store.DataSince(0)
 	a.logo, _ = decodeThumbnail(assets.DarkIcon, logoPixels)
 	a.lightLogo, _ = decodeThumbnail(assets.Icon, logoPixels)
@@ -248,6 +252,7 @@ func Run(dir string, preview bool) error {
 		return err
 	}
 	mygo.App.SetName(Name)
+	mygo.App.SetLanguages("en", "zh")
 	if packagedVersion := mygo.App.Version(); packagedVersion != "" {
 		Version = packagedVersion
 	}
@@ -308,18 +313,12 @@ func Run(dir string, preview bool) error {
 	})
 	mygo.App.WhenReady(func() {
 		mygo.Theme.SetSource(mygo.ThemeSource(a.cfg.Theme))
+		a.preferredLanguages = mygo.App.PreferredLanguages()
+		a.applyLanguage()
+		mygo.App.SetLocale(a.language)
 		a.window = mygo.NewWindow(mygo.WindowOptions{Title: Name, StateKey: "main", Width: 1400, Height: 900, MinWidth: 1050, MinHeight: 650, Content: ui.View(a.view), BackgroundColor: "light-dark(#eef1f5, #14171d)"})
 		_ = a.window.SetIcon(assets.Icon)
-		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-			{Role: mygo.RoleAppMenu},
-			{Label: "File", Submenu: []*mygo.MenuItem{
-				{Label: "Add streamer…", Accelerator: "CmdOrCtrl+N", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { a.addOpen = true; a.window.Invalidate() }},
-				{Label: "Open recordings", Accelerator: "CmdOrCtrl+O", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { a.openFolder(a.cfg.RecordingPath) }},
-				{Label: "Settings…", Accelerator: "CmdOrCtrl+,", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { a.page = "settings"; a.window.Invalidate() }},
-				mygo.Separator(), {Role: mygo.RoleQuit},
-			}},
-			{Role: mygo.RoleEditMenu}, {Role: mygo.RoleWindowMenu},
-		}))
+		a.setMenu()
 		go a.updates()
 		if !a.preview {
 			a.checkFFmpeg(true)
@@ -394,7 +393,7 @@ func (a *application) updates() {
 			a.update(func() {
 				a.refresh()
 				if a.store.Config().Notifications && mygo.NotificationsSupported() {
-					n := mygo.NewNotification(mygo.NotificationOptions{Title: "Recording started", Body: event.Name + " is live. Your recording has started.", Group: "recordings"})
+					n := mygo.NewNotification(mygo.NotificationOptions{Title: a.tr("Recording started"), Body: a.tr("%s is live. Your recording has started.", event.Name), Group: "recordings"})
 					n.OnClick(func() { a.window.Show(); a.window.Focus(); a.page = "streamers"; a.window.Invalidate() })
 					if err := n.Show(); err != nil {
 						a.log.WriteError("WARN", "notifications", "Could not show the desktop notification: "+fault.Reason(err)+". Recording has started and is unaffected.", err)
@@ -414,18 +413,18 @@ func (a *application) view(c *ui.Context) {
 	a.autoValidateCookie(c)
 	t := c.Theme()
 	if a.message != "" {
-		c.AddToast(ui.Toast{Title: a.message, Type: "error", Timeout: 6 * time.Second})
+		c.AddToast(ui.Toast{Title: a.tr(a.message), Type: "error", Timeout: 6 * time.Second})
 		a.message = ""
 	}
 	for _, message := range a.toasts {
-		c.AddToast(ui.Toast{Title: message, Type: "success"})
+		c.AddToast(ui.Toast{Title: a.tr(message), Type: "success"})
 	}
 	a.toasts = nil
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		a.sidebar(c)
 		ui.Column(c).Grow(1).MinWidth(0).Padding(28).Gap(22).Children(func() {
 			if a.preview {
-				ui.Text(c, "DESIGN PREVIEW · monitoring is disabled").FontSize(11).TextColor(t.Warning)
+				ui.Text(c, a.tr("DESIGN PREVIEW · monitoring is disabled")).FontSize(11).TextColor(t.Warning)
 			}
 			switch a.page {
 			case "recordings":
@@ -456,11 +455,11 @@ func (a *application) sidebar(c *ui.Context) {
 				ui.Image(c, logo).Size(66, 66)
 			}
 			ui.Text(c, "BIGO LIVE").FontSize(18).FontWeight(700)
-			ui.Text(c, "RECORDER").FontSize(11).FontWeight(600).TextColor(t.TextMuted)
+			ui.Text(c, a.tr("RECORDER")).FontSize(11).FontWeight(600).TextColor(t.TextMuted)
 		})
 		ui.Sidebar(c, &a.page, func() {
 			for _, nav := range []struct{ id, label string }{{"streamers", "Streamers"}, {"recordings", "Recordings"}, {"logs", "Logs"}, {"settings", "Settings"}} {
-				navigationItem(c, nav.id, nav.label, a.page == nav.id)
+				a.navigationItem(c, nav.id, a.tr(nav.label), a.page == nav.id)
 			}
 		}).Width(192).Grow(1).Background(background)
 		ui.Column(c).Padding(14, 10).Gap(12).Children(func() {
@@ -472,8 +471,8 @@ func (a *application) sidebar(c *ui.Context) {
 				ffmpeg = "FFmpeg ready"
 				color = t.Success
 			}
-			ui.Text(c, "●  "+ffmpeg).FontSize(12).TextColor(color)
-			listener := "Native listener: " + a.snapshot.Listener.State
+			ui.Text(c, "●  "+a.tr(ffmpeg)).FontSize(12).TextColor(color)
+			listener := a.tr("Native listener: %s", a.tr(a.snapshot.Listener.State))
 			listenerColor := t.TextMuted
 			switch a.snapshot.Listener.State {
 			case "connecting", "retrying", "partial", "unavailable":
@@ -484,7 +483,7 @@ func (a *application) sidebar(c *ui.Context) {
 				listenerColor = t.Danger
 			}
 			if !a.store.Config().NativeListening {
-				listener = "Queued polling"
+				listener = a.tr("Queued polling")
 				listenerColor = t.TextMuted
 			}
 			ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
@@ -496,7 +495,7 @@ func (a *application) sidebar(c *ui.Context) {
 	})
 }
 
-func header(c *ui.Context, title, subtitle string, action func()) {
+func (a *application) header(c *ui.Context, title, subtitle string, action func()) {
 	ui.Row(c).AlignItems(ui.Center).Gap(16).FillWidth().Children(func() {
 		ui.Column(c).Grow(1).Gap(7).Children(func() {
 			ui.Text(c, title).FontSize(30).FontWeight(700)
@@ -583,8 +582,9 @@ func (a *application) autoValidateCookie(c *ui.Context) {
 }
 
 func (a *application) choosePath(directory bool, destination *string) {
+	title := a.tr("Choose a path")
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.window, Title: "Choose a path", Directory: directory, CreateDirectories: directory})
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.window, Title: title, Directory: directory, CreateDirectories: directory})
 		a.update(func() {
 			if err != nil {
 				a.message = err.Error()
@@ -650,4 +650,17 @@ func (w windowStore) LoadWindowStates() (map[string]mygo.WindowState, error) {
 }
 func (w windowStore) SaveWindowStates(states map[string]mygo.WindowState) error {
 	return w.store.SaveWindow(state.Window(states["main"]))
+}
+
+func (a *application) setMenu() {
+	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+		{Role: mygo.RoleAppMenu},
+		{Label: a.tr("File"), Submenu: []*mygo.MenuItem{
+			{Label: a.tr("Add streamer…"), Accelerator: "CmdOrCtrl+N", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { a.addOpen = true; a.window.Invalidate() }},
+			{Label: a.tr("Open recordings"), Accelerator: "CmdOrCtrl+O", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { a.openFolder(a.cfg.RecordingPath) }},
+			{Label: a.tr("Settings…"), Accelerator: "CmdOrCtrl+,", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { a.page = "settings"; a.window.Invalidate() }},
+			mygo.Separator(), {Role: mygo.RoleQuit},
+		}},
+		{Role: mygo.RoleEditMenu}, {Role: mygo.RoleWindowMenu},
+	}))
 }

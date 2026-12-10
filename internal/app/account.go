@@ -21,28 +21,28 @@ func (a *application) sessionBadge() sessionBadge {
 	saved, savedErr := bigo.ParseCookie(a.store.Config().Cookie)
 	cookie, err := bigo.ParseCookie(a.cfg.Cookie)
 	if err != nil || savedErr != nil {
-		return sessionBadge{name: "Session invalid", detail: "Check in Settings", tooltip: "The session cookie format is invalid. Update it in Settings.", invalid: true}
+		return sessionBadge{name: a.tr("Session invalid"), detail: a.tr("Check in Settings"), tooltip: a.tr("The session cookie format is invalid. Update it in Settings."), invalid: true}
 	}
 	if cookie != saved {
-		return sessionBadge{name: "Session changes unsaved", detail: "Save in Settings", tooltip: "Save your session changes in Settings before this account is used.", attention: true}
+		return sessionBadge{name: a.tr("Session changes unsaved"), detail: a.tr("Save in Settings"), tooltip: a.tr("Save your session changes in Settings before this account is used."), attention: true}
 	}
 	if strings.TrimSpace(saved) == "" {
-		return sessionBadge{name: "Session missing", detail: "Set up in Settings", tooltip: "Set up your BIGO session in Settings, then add a streamer.", attention: true}
+		return sessionBadge{name: a.tr("Session missing"), detail: a.tr("Set up in Settings"), tooltip: a.tr("Set up your BIGO session in Settings, then add a streamer."), attention: true}
 	}
 	if a.account != nil && a.accountCookie == saved && a.account.ID != "" {
 		name := strings.TrimSpace(a.account.Name)
 		if name == "" {
-			name = "BIGO account"
+			name = a.tr("BIGO account")
 		}
-		return sessionBadge{name: name, detail: "BIGO ID " + a.account.ID, avatar: a.account.Avatar, tooltip: name + "\nBIGO ID " + a.account.ID + "\nLast verified account for the saved session. Open Settings to validate again."}
+		return sessionBadge{name: name, detail: "BIGO ID " + a.account.ID, avatar: a.account.Avatar, tooltip: name + "\nBIGO ID " + a.account.ID + "\n" + a.tr("Last verified account for the saved session. Open Settings to validate again.")}
 	}
 	if a.validating || a.cookieLastChecked != a.cfg.Cookie {
-		return sessionBadge{name: "Checking session…", detail: "Verifying BIGO account", tooltip: "Checking the account associated with your saved session.", attention: true}
+		return sessionBadge{name: a.tr("Checking session…"), detail: a.tr("Verifying BIGO account"), tooltip: a.tr("Checking the account associated with your saved session."), attention: true}
 	}
 	if errors.Is(a.accountError, bigo.ErrLoginRequired) {
-		return sessionBadge{name: "Session expired", detail: "Update in Settings", tooltip: "BIGO rejected the saved session. Sign in again and update the cookie in Settings.", invalid: true}
+		return sessionBadge{name: a.tr("Session expired"), detail: a.tr("Update in Settings"), tooltip: a.tr("BIGO rejected the saved session. Sign in again and update the cookie in Settings."), invalid: true}
 	}
-	return sessionBadge{name: "Session unverified", detail: "Check in Settings", tooltip: "The saved session could not be verified. Check your connection or validate the account again in Settings.", attention: true}
+	return sessionBadge{name: a.tr("Session unverified"), detail: a.tr("Check in Settings"), tooltip: a.tr("The saved session could not be verified. Check your connection or validate the account again in Settings."), attention: true}
 }
 
 func (a *application) sessionIndicator(c *ui.Context) {
@@ -54,14 +54,14 @@ func (a *application) sessionIndicator(c *ui.Context) {
 	if badge.invalid {
 		color = c.Theme().Danger
 	}
-	if ui.ButtonBase(c).Label("BIGO session").FillWidth().MinWidth(0).Padding(0).Tooltip(badge.tooltip).Children(func() {
+	if ui.ButtonBase(c).Label(a.tr("BIGO session")).FillWidth().MinWidth(0).Padding(0).Tooltip(badge.tooltip).Children(func() {
 		ui.Row(c).FillWidth().MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
 			if badge.avatar != "" {
 				if avatar := a.avatar(c, badge.avatar); avatar != nil {
-					ui.Image(c, avatar).Label("BIGO account avatar").Size(32, 32).Shrink(0).Radius(16)
+					ui.Image(c, avatar).Label(a.tr("BIGO account avatar")).Size(32, 32).Shrink(0).Radius(16)
 				} else {
 					initial, _ := utf8.DecodeRuneInString(badge.name)
-					ui.Box(c).Label("BIGO account avatar placeholder").Size(32, 32).Shrink(0).Radius(16).Background(c.Theme().Accent.Alpha(0.15)).Center().Children(func() {
+					ui.Box(c).Label(a.tr("BIGO account avatar placeholder")).Size(32, 32).Shrink(0).Radius(16).Background(c.Theme().Accent.Alpha(0.15)).Center().Children(func() {
 						ui.Text(c, strings.ToUpper(string(initial))).FontWeight(600).TextColor(c.Theme().Accent)
 					})
 				}

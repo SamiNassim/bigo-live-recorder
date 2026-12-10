@@ -85,6 +85,27 @@ follows them using the account associated with your saved session and enables
 their individual live notices.** Make sure live notifications are also enabled
 in that BIGO account's settings.
 
+## Interface language
+
+The app supports **English** and **Simplified Chinese (简体中文)**. By default,
+it uses the first supported language in your operating system’s preferred-language
+list, falling back to English. Chinese language preferences work in any region,
+including Singapore (`zh-SG`), Malaysia, Taiwan, Hong Kong, and Macao. Your country
+or regional date format alone does not select Chinese; English-speaking users in
+Singapore keep English. Traditional Chinese preferences also select the Simplified
+Chinese interface.
+
+To override detection, open **Settings → Language / 语言**, choose **English** or
+**简体中文**, and click **Save settings**. The interface changes immediately after
+saving, and your choice is remembered on the next launch. Choose **Automatic
+(system)** to follow your system language again. In Chinese, the controls are
+**设置 → 语言 / Language → 界面语言**, followed by **保存设置**.
+
+Menus, settings, dialogs, recording statuses, and desktop recording notifications
+are translated. Streamer names and file paths are preserved. Diagnostic log
+entries remain in English; errors from the operating system, BIGO, or FFmpeg can
+retain their original wording.
+
 ## Connect your BIGO account
 
 **We strongly recommend creating a brand-new BIGO account exclusively for this

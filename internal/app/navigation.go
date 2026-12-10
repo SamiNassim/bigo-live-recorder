@@ -4,7 +4,7 @@ import "github.com/egoist/mygo/ui"
 
 // Keep native sidebar navigation, focus rings and accessibility, but do not
 // dim the selected page when keyboard focus moves into its content.
-func navigationItem(c *ui.Context, id, label string, selected bool) {
+func (a *application) navigationItem(c *ui.Context, id, label string, selected bool) {
 	t := c.Theme()
 	color := t.Accent
 	item := ui.SidebarItem(c, id, nil, label).Padding(13, 12, 13, 36)
