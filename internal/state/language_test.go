@@ -19,7 +19,7 @@ func TestLanguagePreferencePersistenceAndLegacyDefault(t *testing.T) {
 	if store.Config().Language != "" {
 		t.Fatal("an existing configuration no longer follows system preferences")
 	}
-	for _, language := range []string{"zh", "en", ""} {
+	for _, language := range []string{"zh", "zh-Hant", "en", ""} {
 		cfg := store.Config()
 		cfg.Language = language
 		if err := store.SaveConfig(cfg); err != nil {

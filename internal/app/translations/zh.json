@@ -144,9 +144,7 @@
   "BIGO account warning": "BIGO 账号使用提醒",
   "Use this account in only one native listener at a time. Another app or browser connected with this account can disconnect this app.\nMake sure live notifications are enabled in your BIGO account settings.": "同一账号同时只能用于一个原生通知监听程序。其他应用或浏览器若使用此账号建立连接，可能会使本应用断开连接。\n请确保已在 BIGO 账号设置中开启直播通知。",
   "Language / 语言": "语言 / Language",
-  "Automatic uses your preferred system language. Save settings to apply.": "自动模式按系统首选语言选择界面语言。点击“保存设置”后生效。",
   "Interface language / 界面语言": "界面语言 / Interface language",
-  "Automatic (system)": "自动（跟随系统）",
   "Proxy": "代理",
   "Optional connection routing for BIGO authentication, live notifications, and recordings. Leave disabled to keep the current connection behavior.": "可为 BIGO 身份验证、开播通知和录制配置代理。保持关闭即可沿用当前连接方式。",
   "Use a proxy": "使用代理",
@@ -347,7 +345,6 @@
   "View logs": "查看日志",
   "Initial streamer checks": "主播初始检查",
   "See Logs for details.": "详情请查看日志。",
-  "choose Automatic, English, or Chinese for the interface language": "请选择自动、英语或中文作为界面语言",
   "BIGO listener device identity is missing": "缺少 BIGO 通知监听的设备标识",
   "choose System, Dark, or Light appearance": "请选择跟随系统、深色或浅色外观",
   "choose a recording folder": "请选择录制文件夹",
@@ -390,5 +387,11 @@
   "enter output options only, without paths or placeholders": "请仅填写输出选项，不要填写路径或占位符",
   "filters cannot read external files": "滤镜不得读取外部文件",
   "could not create the recording folder; check disk space and folder permissions": "无法创建录制文件夹，请检查磁盘空间和文件夹权限",
-  "FFmpeg not found": "未检测到 FFmpeg"
+  "FFmpeg not found": "未检测到 FFmpeg",
+  "Detected on first launch. Save settings to change your language.": "首次启动时会检测语言。若要更改语言，请选择后点击“保存设置”。",
+  "Could not save the detected language. Try Save settings again.": "无法保存检测到的语言，请再次点击“保存设置”。",
+  "choose English, Simplified Chinese, or Traditional Chinese for the interface language": "请选择英语、简体中文或繁体中文作为界面语言",
+  "%dh %02dm": "%d小时%02d分",
+  "%dm %02ds": "%d分%02d秒",
+  "%ds": "%d秒"
 }

@@ -149,8 +149,8 @@ func Defaults() Config {
 }
 
 func (c Config) Validate() error {
-	if c.Language != "" && c.Language != "en" && c.Language != "zh" {
-		return errors.New("choose Automatic, English, or Chinese for the interface language")
+	if c.Language != "" && c.Language != "en" && c.Language != "zh" && c.Language != "zh-Hant" {
+		return errors.New("choose English, Simplified Chinese, or Traditional Chinese for the interface language")
 	}
 	if err := c.Proxy.Validate(); err != nil {
 		return err

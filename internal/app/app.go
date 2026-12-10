@@ -59,8 +59,7 @@ type application struct {
 	recordRows     tableCache[state.Recording]
 	recordTree     recordingTree
 
-	language           string
-	preferredLanguages []string
+	language string
 
 	page                           string
 	query, status, priority, order string
@@ -252,7 +251,7 @@ func Run(dir string, preview bool) error {
 		return err
 	}
 	mygo.App.SetName(Name)
-	mygo.App.SetLanguages("en", "zh")
+	mygo.App.SetLanguages("en", "zh", "zh-Hant")
 	if packagedVersion := mygo.App.Version(); packagedVersion != "" {
 		Version = packagedVersion
 	}
@@ -313,8 +312,12 @@ func Run(dir string, preview bool) error {
 	})
 	mygo.App.WhenReady(func() {
 		mygo.Theme.SetSource(mygo.ThemeSource(a.cfg.Theme))
-		a.preferredLanguages = mygo.App.PreferredLanguages()
-		a.applyLanguage()
+		if a.cfg.Language == "" {
+			if err := a.initializeLanguage(mygo.App.PreferredLanguages()); err != nil {
+				a.message = "Could not save the detected language. Try Save settings again."
+				a.log.WriteError("WARN", "settings", a.message, err)
+			}
+		}
 		mygo.App.SetLocale(a.language)
 		a.window = mygo.NewWindow(mygo.WindowOptions{Title: Name, StateKey: "main", Width: 1400, Height: 900, MinWidth: 1050, MinHeight: 650, Content: ui.View(a.view), BackgroundColor: "light-dark(#eef1f5, #14171d)"})
 		_ = a.window.SetIcon(assets.Icon)
