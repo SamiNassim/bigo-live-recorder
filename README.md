@@ -283,6 +283,11 @@ version until the next rebuild finishes. The video does not grow during playback
 a rebuilt and validated replay replaces the previous file. Use the broadcast's
 right-click menu to **Rebuild room replay** after its guest recordings finish.
 
+If replay creation fails, use **Retry room replay** in the same menu. Replays
+handle cached audio arriving after newer packets; missing timing evidence still
+stops assembly. When a saved track's end does not match its timing evidence,
+**Logs** identifies the file, track, and both end times.
+
 ### Split long recordings
 
 In **Settings → Recording → Split recordings**, choose **By duration** or

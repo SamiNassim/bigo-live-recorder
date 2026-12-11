@@ -122,6 +122,65 @@ func TestCancelledReconciliation(t *testing.T) {
 	}
 }
 
+func TestReconcileUsesFurthestTimingSpanAfterCachedPackets(t *testing.T) {
+	for _, video := range []bool{false, true} {
+		t.Run(map[bool]string{false: "audio", true: "video"}[video], func(t *testing.T) {
+			dir := t.TempDir()
+			j, err := Open(dir, "fixture-room")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			const name = "guest.mkv"
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("fixture-media"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			w, err := j.Create(Entry{File: name, UID: 900000001, Epoch: time.Unix(1900000000, 0)}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			// Both rewinds split the evidence into spans. The second span
+			// reaches the track's end; the final cached span ends earlier.
+			for _, span := range [][2]int{{0, 100}, {50, 200}, {75, 125}} {
+				for i := span[0]; i < span[1]; i++ {
+					w.Write(Frame{Received: time.Second + time.Duration(count)*20*time.Millisecond,
+						SourcePTS: uint32(i * 20), SourceDTS: uint32(i * 20), PTS: int64(i * 1800), DTS: int64(i * 1800),
+						Duration: 20 * time.Millisecond, Video: video})
+					count++
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			end := 4.0
+			probe := func(context.Context, string) ([]TrackInfo, error) {
+				return []TrackInfo{{Video: video, First: 7, End: 7 + end, Packets: int64(count), PacketDuration: .02}}, nil
+			}
+			p, err := Reconcile(context.Background(), dir, probe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(p.Clips) != 2 || math.Abs(p.Duration-4) > 1e-8 {
+				t.Fatalf("cached span changed replay coverage: %+v", p)
+			}
+			first, last := p.Clips[0], p.Clips[1]
+			if first.Start != 0 || math.Abs(last.Start-first.End) > 1e-8 || math.Abs(last.End-4) > 1e-8 || math.Abs(last.FileEnd-11) > 1e-8 {
+				t.Fatalf("cached span introduced an overlap, gap or wrong file boundary: %+v", p.Clips)
+			}
+			// Choosing the furthest span must retain the refusal to assemble
+			// media whose end is missing from the sidecar.
+			for _, unmatched := range []float64{2, 6} {
+				end = unmatched
+				_, err := Reconcile(context.Background(), dir, probe)
+				if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "timing evidence") {
+					t.Fatalf("accepted unmatched track end %.2f or omitted its filename: %v", end, err)
+				}
+			}
+		})
+	}
+}
+
 func TestReconcileSnapshotSkipsOnlyFinalizedEmptyAttempts(t *testing.T) {
 	dir := t.TempDir()
 	j, err := Open(dir, "fixture-room")

@@ -324,6 +324,15 @@ func ReconcileThrough(ctx context.Context, dir string, probe Probe, through time
 			}
 			a := actual[index]
 			shift := a.First - t.first
+			// Cached packets can arrive after newer media and start a final
+			// span that ends earlier. Validate against the furthest timestamp,
+			// rather than mistaking arrival order for the end of the track.
+			last := t.spans[0]
+			for _, s := range t.spans[1:] {
+				if s.muxEnd > last.muxEnd {
+					last = s
+				}
+			}
 			for _, s := range t.spans {
 				if video && a.PacketDuration > 0 && a.PacketDuration < 1 {
 					correction := a.PacketDuration - .04
@@ -337,9 +346,13 @@ func ReconcileThrough(ctx context.Context, dir string, probe Probe, through time
 				}
 				// The final packet duration comes from the saved file, rather
 				// than a nominal frame rate or the time FFmpeg finished writing.
-				if s == t.spans[len(t.spans)-1] {
+				if s == last {
 					if math.Abs(a.End-(s.muxEnd+shift)) > 1 {
-						return Plan{}, errors.New("the saved media extends beyond its timing evidence; originals are preserved")
+						track := "audio"
+						if video {
+							track = "video"
+						}
+						return Plan{}, fmt.Errorf("saved %s track in %q ends at %.3f s, but its timing evidence ends at %.3f s; originals are preserved", track, entry.File, a.End, s.muxEnd+shift)
 					}
 					s.end += a.End - (s.muxEnd + shift)
 					s.clip.FileEnd = a.End
