@@ -32,6 +32,7 @@ type Account struct {
 }
 type Stream struct {
 	native     *pJoinChannelRes
+	offline    bool
 	Alive      int      `json:"alive"`
 	UID        uint32   `json:"uid"`
 	Name       string   `json:"nick_name"`
@@ -50,6 +51,7 @@ func (s *Stream) UnmarshalJSON(b []byte) error {
 	type plain Stream
 	var fields struct {
 		*plain
+		Alive    *int            `json:"alive"`
 		UID      json.RawMessage `json:"uid"`
 		RoomID   json.RawMessage `json:"roomId"`
 		Nickname string          `json:"nickname"`
@@ -59,6 +61,11 @@ func (s *Stream) UnmarshalJSON(b []byte) error {
 	fields.plain = (*plain)(s)
 	if err := json.Unmarshal(b, &fields); err != nil {
 		return err
+	}
+	s.Alive, s.offline = 0, false
+	if fields.Alive != nil {
+		s.Alive = *fields.Alive
+		s.offline = s.Alive == 0
 	}
 	text := func(v json.RawMessage) string {
 		if len(v) == 0 || string(v) == "null" {
@@ -91,6 +98,10 @@ func (s *Stream) UnmarshalJSON(b []byte) error {
 	}
 	return nil
 }
+
+// Offline reports an explicit provider status. Missing status fields, login
+// failures and missing playback URLs do not establish that a broadcast ended.
+func (s Stream) Offline() bool { return s.offline && s.Alive == 0 && !s.NeedLogin }
 
 // Presence includes the native room in an app link even when web playback is
 // unavailable. Accept it only when its target matches the response's account.

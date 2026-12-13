@@ -43,6 +43,32 @@ func (h *modeChangedRecording) Result() recording.Result {
 	return recording.Result{Path: h.File(), EndedAt: time.Now(), RoomModeChanged: true}
 }
 
+type endedRoomRecording struct{ fakeRecording }
+
+func (h *endedRoomRecording) Result() recording.Result {
+	return recording.Result{Path: h.File(), EndedAt: time.Now(), RoomEnded: true}
+}
+
+func TestConfirmedRoomEndAutomaticallyQueuesFinalizedReplay(t *testing.T) {
+	e, b := replayEngine(t)
+	if err := e.store.Update(func(d *state.Data) error { d.Broadcasts[0].EndedAt = time.Time{}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	e.replay = func(_ context.Context, snapshot state.Broadcast, _ state.Config, _ func(recording.ReplayProgress)) (string, error) {
+		if snapshot.EndedAt.IsZero() {
+			t.Error("room end was lost before assembling its replay")
+		}
+		path := filepath.Join(b.Directory, "replay.mkv")
+		return path, os.WriteFile(path, []byte("fixture-replay"), 0644)
+	}
+	it := &item{row: Row{Streamer: state.Streamer{ID: b.StreamerID}}, handle: &endedRoomRecording{}, broadcastID: b.ID}
+	e.completed(it)
+	waitFor(t, func() bool { return e.store.Data().Broadcasts[0].ReplayPath != "" })
+	if saved := e.store.Data().Broadcasts[0]; saved.EndedAt.IsZero() || saved.ReplayError != "" || saved.ReplayPending {
+		t.Fatal("completed room remained captured without its replay", saved)
+	}
+}
+
 func TestRoomModeChangeAutomaticallyQueuesCapturedReplay(t *testing.T) {
 	e, b := replayEngine(t)
 	e.store.Update(func(d *state.Data) error { d.Broadcasts[0].EndedAt = time.Time{}; return nil })

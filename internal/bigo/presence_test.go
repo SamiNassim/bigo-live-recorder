@@ -70,3 +70,31 @@ func TestPresenceDoesNotReplaceExplicitRoomOrUseOfflineLink(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflineRequiresExplicitStatusAndNoLoginFailure(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"alive":0,"uid":123}`, true},
+		{`{"alive":1,"uid":123}`, false},
+		{`{"uid":123}`, false},
+		{`{"alive":null,"uid":123}`, false},
+		{`{"alive":0,"uid":123,"needLogin":true}`, false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			// Reuse a value to ensure omitted fields cannot retain the previous
+			// response's explicit offline evidence.
+			var stream Stream
+			if err := json.Unmarshal([]byte(`{"alive":0}`), &stream); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(tc.body), &stream); err != nil {
+				t.Fatal(err)
+			}
+			if stream.Offline() != tc.want {
+				t.Fatalf("offline=%t, want %t", stream.Offline(), tc.want)
+			}
+		})
+	}
+}

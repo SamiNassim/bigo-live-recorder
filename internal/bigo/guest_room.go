@@ -143,12 +143,21 @@ func (r *guestRoom) refresh() (Stream, error) {
 		r.mu.Unlock()
 		return fresh, nil
 	}
+	lastMedia := r.lastMedia.Load()
 	fresh, err := r.recovery.Refresh(ctx)
 	if errors.Is(err, ErrRoomEnded) && r.recovery.Room != nil {
 		fresh, err = r.recovery.Room(ctx, source)
 	}
 	if err != nil {
 		return Stream{}, err
+	}
+	// The native room ticket can remain valid after its broadcaster goes
+	// offline. Honor an explicit offline status for this same broadcaster
+	// once the room has no media, instead of replacing it with that ticket.
+	// A frame arriving during the request invalidates the idle observation.
+	if fresh.Offline() && source.UID != 0 && fresh.UID == source.UID &&
+		r.lastMedia.Load() == lastMedia && time.Since(time.Unix(0, lastMedia)) >= time.Minute {
+		return fresh, ErrRoomEnded
 	}
 	if fresh.Alive != 1 || fresh.RoomID != source.RoomID || fresh.RoomKind != source.RoomKind ||
 		(fresh.UID != 0 && source.UID != 0 && fresh.UID != source.UID) {

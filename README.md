@@ -278,6 +278,11 @@ separately from the original media. A blue border and meter indicate likely spee
 camera and audio-only guests. Quiet noise and brief sounds are filtered, but
 music or background voices can still activate the indicator.
 
+During existing recovery checks after room media stops, an explicit offline
+status for the same broadcaster ends the capture even if BIGO still supplies a
+room ticket. Missing status fields, request failures, and temporary media gaps
+alone do not mark the broadcast as ended. This adds no periodic status checks.
+
 If recording resumes in the same broadcast, **Replay** opens the last completed
 version until the next rebuild finishes. The video does not grow during playback:
 a rebuilt and validated replay replaces the previous file. Use the broadcast's

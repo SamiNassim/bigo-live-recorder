@@ -2,10 +2,96 @@ package bigo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestIdleGuestRoomHonorsOfflineStatusWithoutWaitingForTicketExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		refreshErr error
+		resumed    bool
+		ended      bool
+	}{
+		{name: "offline with a stale native ticket", body: `{"alive":0,"uid":900000001}`, ended: true},
+		{name: "quiet room still broadcasting", body: `{"alive":1,"uid":900000001}`},
+		{name: "missing status", body: `{"uid":900000001}`},
+		{name: "missing broadcaster", body: `{"alive":0}`},
+		{name: "wrong broadcaster", body: `{"alive":0,"uid":900000002}`},
+		{name: "login required", body: `{"alive":0,"uid":900000001,"needLogin":true}`},
+		{name: "request timed out", body: `{"alive":0,"uid":900000001}`, refreshErr: context.DeadlineExceeded},
+		{name: "media resumed during check", body: `{"alive":0,"uid":900000001}`, resumed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			source := Stream{Alive: 1, UID: 900000001, RoomID: "8589934634", RoomKind: RoomAudioMultiGuest, native: &pJoinChannelRes{}}
+			refreshes, tickets := 0, 0
+			r := &guestRoom{ctx: ctx, source: source}
+			r.lastMedia.Store(time.Now().Add(-2 * time.Minute).UnixNano())
+			r.recovery = StreamRecovery{Refresh: func(context.Context) (Stream, error) {
+				refreshes++
+				if tc.resumed {
+					r.lastMedia.Store(time.Now().UnixNano())
+				}
+				var fresh Stream
+				if err := json.Unmarshal([]byte(tc.body), &fresh); err != nil {
+					t.Fatal(err)
+				}
+				return fresh, tc.refreshErr
+			}, Room: func(context.Context, Stream) (Stream, error) {
+				tickets++
+				return source, nil
+			}}
+			_, err := r.refresh()
+			if errors.Is(err, ErrRoomEnded) != tc.ended || refreshes != 1 {
+				t.Fatal("incorrect idle-room outcome", err, refreshes)
+			}
+			if tc.ended && tickets != 0 {
+				t.Fatal("offline status was replaced by a stale room ticket")
+			}
+		})
+	}
+}
+
+func TestExistingIdleWatchEndsCaptureAfterOfflineResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		source := Stream{Alive: 1, UID: 900000001, RoomID: "8589934634", RoomKind: RoomAudioMultiGuest, native: &pJoinChannelRes{}}
+		refreshes, tickets := 0, 0
+		r := &guestRoom{ctx: ctx, cancel: cancel, source: source, recovery: StreamRecovery{
+			Refresh: func(context.Context) (Stream, error) {
+				refreshes++
+				var offline Stream
+				if err := json.Unmarshal([]byte(`{"alive":0,"uid":900000001}`), &offline); err != nil {
+					t.Fatal(err)
+				}
+				return offline, nil
+			},
+			Room: func(context.Context, Stream) (Stream, error) {
+				tickets++
+				return source, nil
+			},
+		}}
+		r.lastMedia.Store(time.Now().UnixNano())
+		done := make(chan struct{})
+		go func() { defer close(done); r.watchMedia() }()
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("existing recovery watchdog kept an offline room open")
+		}
+		if !errors.Is(r.err, ErrRoomEnded) || refreshes != 1 || tickets != 0 {
+			t.Fatal("offline recovery failed or issued extra requests", r.err, refreshes, tickets)
+		}
+	})
+}
 
 func TestGuestRoomEndRequiresNativeConfirmation(t *testing.T) {
 	for _, test := range []struct {
