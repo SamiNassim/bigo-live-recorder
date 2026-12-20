@@ -27,7 +27,10 @@ type StreamRecovery struct {
 	Origin func(context.Context, Stream) (Stream, error)
 	// Room refreshes an existing room through the native listener after media
 	// fails. An explicit not-found response confirms its end.
-	Room    func(context.Context, Stream) (Stream, error)
+	Room func(context.Context, Stream) (Stream, error)
+	// RoomEnd waits for an explicit room-status push. It must not infer the
+	// end from media silence or periodically request the broadcaster's status.
+	RoomEnd func(context.Context, Stream) error
 	stopHLS func() bool
 }
 

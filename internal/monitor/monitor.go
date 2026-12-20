@@ -172,6 +172,15 @@ func (e *Engine) startRecording(ctx context.Context, streamer state.Streamer, so
 			return native.OriginStream(ctx, current, e.hub)
 		}
 	}
+	if events, ok := e.client.(interface {
+		WatchRoomEnd(context.Context, bigo.Stream, func(error)) error
+	}); ok && cfg.NativeListening {
+		recovery.RoomEnd = func(ctx context.Context, current bigo.Stream) error {
+			return events.WatchRoomEnd(ctx, current, func(err error) {
+				recovery.Log("WARN", "Room-end notification connection interrupted; reconnecting while recording continues.", "", err)
+			})
+		}
+	}
 	options, err := e.broadcastOptions(ctx, streamer, stream, cfg)
 	if err != nil {
 		return nil, err

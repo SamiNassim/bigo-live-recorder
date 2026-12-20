@@ -61,6 +61,9 @@ func OpenGuestRoom(parent context.Context, source Stream, recovery StreamRecover
 		frames: make(chan guestFrame, 256), guests: make(chan Participant, 64), done: make(chan struct{}), members: make(map[uint32]*guestMember), epoch: time.Now(), splitInterval: splitInterval}
 	r.lastMedia.Store(time.Now().UnixNano())
 	r.workers.Add(2)
+	if recovery.RoomEnd != nil {
+		r.workers.Go(func() { r.watchEnd(source) })
+	}
 	if source.RoomKind == RoomHybridMultiGuest && len(source.native.video) > 0 {
 		r.workers.Add(1)
 		go func() { defer r.workers.Done(); r.transport(true) }()
@@ -70,6 +73,12 @@ func OpenGuestRoom(parent context.Context, source Stream, recovery StreamRecover
 	go func() { r.workers.Wait(); close(r.frames) }()
 	go r.dispatch()
 	return r, nil
+}
+
+func (r *guestRoom) watchEnd(source Stream) {
+	if err := r.recovery.RoomEnd(r.ctx, source); errors.Is(err, ErrRoomEnded) {
+		r.finish(err)
+	}
 }
 
 func (r *guestRoom) Next(ctx context.Context) (Participant, error) {

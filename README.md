@@ -278,6 +278,12 @@ separately from the original media. A blue border and meter indicate likely spee
 camera and audio-only guests. Quiet noise and brief sounds are filtered, but
 music or background voices can still activate the indicator.
 
+BIGO's room-status events automatically finalize guest recordings and start
+replay assembly when the broadcast ends, without restarting the app or polling
+the broadcaster. Temporary departures, returns, and media gaps keep the room
+open. Each room uses a temporary visitor connection for these events; it does
+not replace the account connection used for notifications and recording.
+
 During existing recovery checks after room media stops, an explicit offline
 status for the same broadcaster ends the capture even if BIGO still supplies a
 room ticket. Missing status fields, request failures, and temporary media gaps
