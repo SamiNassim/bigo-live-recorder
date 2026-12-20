@@ -73,7 +73,7 @@ func (a *application) streamers(c *ui.Context) {
 						color = t.Success
 					case "Monitoring paused":
 						color = t.Warning
-					case "Checking", "Starting", "Waiting for guest media":
+					case "Checking", "Starting", "Waiting for host", "Waiting for guest media":
 						color = t.Accent
 					case "Needs attention":
 						color = t.Warning

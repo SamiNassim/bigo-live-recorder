@@ -1,0 +1,195 @@
+package monitor
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"bigo-live-recorder/internal/bigo"
+	"bigo-live-recorder/internal/network"
+)
+
+type soloRoomClient interface {
+	WatchSoloRoom(context.Context, bigo.Stream, func(bigo.SoloStatus), func(error)) error
+}
+
+// A subscription belongs to a broadcast, not an output file. All fields are
+// protected by Engine.mu. Pointer identity rejects late callbacks after reuse.
+type soloWatch struct {
+	room       string
+	status     bigo.SoloStatus
+	returned   bool
+	identified bool
+	signal     bool // A new-live notification may precede the old room end.
+	gap        bool // A visitor disconnect may have hidden a return notice.
+	cancel     context.CancelFunc
+}
+
+func (it *item) stopSolo() {
+	if it.solo != nil {
+		it.solo.cancel()
+		it.solo = nil
+	}
+}
+
+func (e *Engine) watchSolo(recordCtx context.Context, id string, source bigo.Stream, client soloRoomClient) func() bigo.SoloStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	it := e.items[id]
+	if it == nil || recordCtx.Err() != nil || e.ctx.Err() != nil || source.RoomID == "" || source.RoomID == "0" || source.RoomKind.MultiGuest() || it.row.Streamer.Paused || it.row.Streamer.RecordingPaused {
+		return nil
+	}
+	it.stopSolo()
+	ctx, cancel := context.WithCancel(network.WithRoute(e.ctx, network.FromContext(recordCtx)))
+	w := &soloWatch{room: source.RoomID, cancel: cancel}
+	it.solo = w
+	e.wg.Go(func() {
+		err := client.WatchSoloRoom(ctx, source, func(status bigo.SoloStatus) {
+			e.soloEvent(id, w, status, nil)
+		}, func(err error) {
+			e.soloEvent(id, w, bigo.SoloLive, err)
+		})
+		if errors.Is(err, bigo.ErrRoomEnded) {
+			e.soloEvent(id, w, bigo.SoloEnded, nil)
+		} else if ctx.Err() == nil {
+			e.soloEvent(id, w, bigo.SoloLive, err)
+		}
+	})
+	return func() bigo.SoloStatus {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if it.solo != w {
+			return bigo.SoloLive
+		}
+		return w.status
+	}
+}
+
+func (e *Engine) soloEvent(id string, w *soloWatch, status bigo.SoloStatus, gap error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	it := e.items[id]
+	if it == nil || it.solo != w || w.status == bigo.SoloEnded || e.ctx.Err() != nil {
+		return
+	}
+	if gap != nil {
+		if w.gap {
+			return
+		}
+		e.log.WriteError("WARN", id, "Solo room events interrupted. Using normal media recovery while reconnecting.", gap)
+		if w.status != bigo.SoloAway {
+			return
+		}
+		w.gap = true
+		if it.handle == nil && it.recordCancel == nil {
+			it.finishSolo()
+			e.wakeUp()
+		}
+		return
+	}
+	w.gap = false
+	if status == w.status {
+		return
+	}
+	w.status = status
+	switch status {
+	case bigo.SoloAway:
+		e.log.Write("INFO", id, "Host away. Keeping incoming media and watching for the host to return.")
+		return
+	case bigo.SoloEnded:
+		e.log.Write("INFO", id, "Solo room ended. Keeping any remaining media until the stream stops.")
+		it.lastSignal, it.lastAttributed = time.Time{}, time.Time{}
+	case bigo.SoloLive:
+		it.lastSignal, it.lastAttributed = time.Time{}, time.Time{}
+		w.returned = true
+		e.log.Write("INFO", id, "Host returned to the solo room.")
+	}
+	// Never interrupt or check a working capture. completed consumes the latest
+	// state, including events that arrived while FFmpeg was finalizing.
+	if it.handle == nil && it.recordCancel == nil {
+		it.finishSolo()
+		e.wakeUp()
+	}
+}
+
+// finishSolo handles the gap between files. A live signal queued during the
+// old recording always gets a chance to resolve the current broadcast.
+func (it *item) finishSolo() {
+	w := it.solo
+	if w == nil {
+		return
+	}
+	it.row.NextCheck = time.Now()
+	it.row.Status = "Waiting"
+	it.initial = false
+	if w.status == bigo.SoloAway {
+		if w.gap {
+			return
+		}
+		it.initial = true
+		it.row.Status = "Waiting for host"
+		if !it.pending {
+			it.row.NextCheck = time.Time{}
+		}
+		return
+	}
+	it.stopSolo()
+	if w.status == bigo.SoloEnded {
+		it.endedRoom = w.room
+		if w.signal {
+			it.pending = true
+			it.identifiedSignal = w.identified
+			it.retryUntil = time.Now().Add(2 * time.Minute)
+		}
+		it.initial = true
+		it.row.Live = false
+		it.row.Status = "Offline"
+		it.row.LiveCheckedAt = time.Now()
+		if !it.pending {
+			// A zero time is immediately eligible with backup polling enabled.
+			// Native-only reconciliation clears this schedule.
+			it.row.NextCheck = time.Now().Add(interval(it.config, it.row.Streamer.LowPriority))
+		}
+	}
+}
+
+// resolveSolo runs only between recordings. A live signal can arrive before
+// the old room closes or before the new room appears in playback results.
+func (it *item) resolveSolo(stream bigo.Stream, signalAtStart uint64) bool {
+	if w := it.solo; w != nil && w.status == bigo.SoloAway {
+		if stream.Alive == 1 && stream.RoomID != "" && stream.RoomID != w.room {
+			it.stopSolo()
+			return false
+		}
+		if w.gap {
+			return false
+		}
+		it.row.Live = true
+		it.finishSolo()
+		it.resolveRestart(signalAtStart)
+		return true
+	}
+	if it.endedRoom == "" || stream.Alive == 1 && stream.RoomID != it.endedRoom {
+		return false
+	}
+	it.row.Live = false
+	it.row.Status = "Offline"
+	it.resolveRestart(signalAtStart)
+	return true
+}
+
+func (it *item) resolveRestart(signalAtStart uint64) {
+	// Generic wakeups can target unrelated accounts. Only retry an identified
+	// restart if the directory still serves the old room or reports offline.
+	if it.signalVersion != signalAtStart {
+		it.row.NextCheck = time.Now()
+	} else if it.pending && it.identifiedSignal && time.Now().Before(it.retryUntil) {
+		it.row.NextCheck = time.Now().Add(15 * time.Second)
+	} else {
+		it.pending = false
+		it.retryUntil = time.Time{}
+		if it.solo != nil {
+			it.row.NextCheck = time.Time{}
+		}
+	}
+}

@@ -91,7 +91,7 @@ func TestRoomEndPushOvertakingJoinResponseIsPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ws.Close()
-	if err := receiveRoomStatus(t.Context(), ws, statusFixtureVisitor(), statusFixtureRoom); !errors.Is(err, ErrRoomEnded) {
+	if err := receiveRoomStatus(t.Context(), ws, statusFixtureVisitor(), statusFixtureRoom, nil); !errors.Is(err, ErrRoomEnded) {
 		t.Fatal("end event was lost while the room join was pending", err)
 	}
 }
@@ -120,7 +120,7 @@ func TestRoomStatusPushDistinguishesEndFromTemporaryAbsence(t *testing.T) {
 			}
 			defer ws.Close()
 			result := make(chan error, 1)
-			go func() { result <- receiveRoomStatus(t.Context(), ws, statusFixtureVisitor(), statusFixtureRoom) }()
+			go func() { result <- receiveRoomStatus(t.Context(), ws, statusFixtureVisitor(), statusFixtureRoom, nil) }()
 			<-quiet
 			select {
 			case err := <-result:
@@ -159,7 +159,7 @@ func TestRoomStatusDisconnectAndCancellationNeverConfirmEnd(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer ws.Close()
-			if err := receiveRoomStatus(ctx, ws, statusFixtureVisitor(), statusFixtureRoom); err == nil || errors.Is(err, ErrRoomEnded) {
+			if err := receiveRoomStatus(ctx, ws, statusFixtureVisitor(), statusFixtureRoom, nil); err == nil || errors.Is(err, ErrRoomEnded) {
 				t.Fatal("lost connection was mistaken for broadcast end", err)
 			}
 		})
@@ -191,7 +191,7 @@ func TestQuietRoomSubscriptionSendsOnlyTransportHeartbeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ws.Close()
-	if err := receiveRoomStatus(ctx, ws, statusFixtureVisitor(), statusFixtureRoom); !errors.Is(err, ErrRoomEnded) {
+	if err := receiveRoomStatus(ctx, ws, statusFixtureVisitor(), statusFixtureRoom, nil); !errors.Is(err, ErrRoomEnded) {
 		t.Fatal("quiet room subscription lost the end event", err)
 	}
 }
@@ -201,6 +201,9 @@ func TestRoomVisitorNeverUsesRealAccountTicketAndIsUniquePerRoom(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/studio/getWebSocketLink" || r.Method != http.MethodPost {
 			t.Error("unexpected status or playback request")
+		}
+		if r.Header.Get("Cookie") != "" {
+			t.Error("account cookie sent for anonymous subscription")
 		}
 		device := r.FormValue("deviceId")
 		if len(device) != 32 || devices[device] {
@@ -262,7 +265,7 @@ func TestRoomStatusSocketUsesConfiguredProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ws.Close()
-	if err := receiveRoomStatus(ctx, ws, statusFixtureVisitor(), statusFixtureRoom); !errors.Is(err, ErrRoomEnded) || tunnels.Load() != 1 {
+	if err := receiveRoomStatus(ctx, ws, statusFixtureVisitor(), statusFixtureRoom, nil); !errors.Is(err, ErrRoomEnded) || tunnels.Load() != 1 {
 		t.Fatal("room event subscription failed through proxy", err, tunnels.Load())
 	}
 }

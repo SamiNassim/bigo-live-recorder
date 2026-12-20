@@ -25,6 +25,7 @@ type nativeCapture struct {
 	mu                sync.Mutex
 	nextMu            sync.Mutex
 	session           *nativeMediaSession
+	soloStatus        func() SoloStatus
 	reconnectErr      error
 	partDone          <-chan struct{}
 	deferred          []*nativeFrameQueue
@@ -58,6 +59,9 @@ func newNativeCaptureWithFallback(parent context.Context, source Stream, recover
 		return nil, err
 	}
 	c := &nativeCapture{ctx: ctx, cancel: cancel, queue: newNativeFrameQueue(8 << 20), done: make(chan struct{}), recovery: recovery, session: session, openFallback: openFallback}
+	if recovery.WatchSolo != nil && !source.RoomKind.MultiGuest() {
+		c.soloStatus = recovery.WatchSolo(parent, source)
+	}
 	recovery.Log("INFO", "Native video and audio connected (Origin requested)", session.setup, nil)
 	go c.receive(source, session)
 	return c, nil
@@ -95,6 +99,13 @@ func (c *nativeCapture) Close() error {
 	return nil
 }
 
+func (c *nativeCapture) soloState() SoloStatus {
+	if c.soloStatus != nil {
+		return c.soloStatus()
+	}
+	return SoloLive
+}
+
 func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 	defer close(c.done)
 	defer func() { session.Close() }()
@@ -111,8 +122,17 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 				c.queue.finish(err)
 				return
 			}
-		} else if c.ctx.Err() == nil && session.canRecoverAudio(err) && !order.audioTime.IsZero() {
+		} else if c.ctx.Err() == nil && c.soloState() == SoloEnded && audioTrackFailed(err) {
+			// Room end can precede the last video packets. The remaining receiver
+			// has its own read deadline, so let it reach EOF without reopening audio.
+			continue
+		} else if c.ctx.Err() == nil && c.soloState() == SoloLive && session.canRecoverAudio(err) && !order.audioTime.IsZero() {
 			if err = c.recoverAudio(&source, session, order, err); err == nil {
+				continue
+			}
+			var track *nativeTrackFailure
+			if c.soloState() == SoloEnded && !errors.Is(err, errNativeMediaOrderClock) && !fault.RequiresAction(err) &&
+				(!errors.As(err, &track) || track.conn == nil || !track.conn.video) {
 				continue
 			}
 			audioRecoveryFailed = true
@@ -147,6 +167,10 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 		}
 		c.reconnectErr = nil
 		c.mu.Unlock()
+		if c.soloState() != SoloLive {
+			c.queue.finish(nil)
+			return
+		}
 		if c.recovery.Refresh == nil {
 			c.queue.finish(err)
 			return
@@ -164,11 +188,19 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 			if attempt > 0 && waitHLS(c.ctx, nativeRecoveryDelay) != nil {
 				break
 			}
+			if c.soloState() != SoloLive {
+				c.queue.finish(nil)
+				return
+			}
 			reconnect.beginAttempt(attempt + 1)
 			ctx, cancel := context.WithTimeout(c.ctx, 25*time.Second)
 			fresh, refreshErr := c.refreshOrigin(ctx, source)
 			reconnect.refresh = time.Since(reconnect.attemptStarted)
 			cancel()
+			if c.soloState() != SoloLive {
+				c.queue.finish(nil)
+				return
+			}
 			if refreshErr != nil {
 				err = reconnect.failure("source refresh", refreshErr)
 				continue

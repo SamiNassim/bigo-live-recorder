@@ -310,6 +310,10 @@ func (c *Client) Check(ctx context.Context, id string) (Stream, error) {
 	return p.Data, nil
 }
 func (c *Client) request(ctx context.Context, method, path string, form url.Values, target any) error {
+	return c.requestWithLogin(ctx, method, path, form, target, true)
+}
+
+func (c *Client) requestWithLogin(ctx context.Context, method, path string, form url.Values, target any, login bool) error {
 	cookie, err := c.wait(ctx)
 	if err != nil {
 		message := "waiting for a turn in the BIGO request queue was interrupted"
@@ -327,7 +331,7 @@ func (c *Client) request(ctx context.Context, method, path string, form url.Valu
 		return err
 	}
 	setRequestHeaders(r, Origin+"/"+url.PathEscape(form.Get("siteId")))
-	if cookie != "" {
+	if login && cookie != "" {
 		r.AddCookie(&http.Cookie{Name: "uniqid", Value: cookie})
 	}
 	if form != nil {

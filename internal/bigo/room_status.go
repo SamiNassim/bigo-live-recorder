@@ -27,20 +27,24 @@ const roomStatusEndpoint = "wss://wss.bigolive.tv/live/official/web"
 // visitor ticket, so observing multiple rooms cannot displace the shared native
 // account login. Heartbeats keep the socket alive; they do not query room status.
 func (c *Client) WatchRoomEnd(ctx context.Context, source Stream, report func(error)) error {
+	return c.watchRoom(ctx, source, nil, report)
+}
+
+func (c *Client) watchRoom(ctx context.Context, source Stream, notify func(SoloStatus), report func(error)) error {
 	if room, err := strconv.ParseUint(source.RoomID, 10, 64); err != nil || room == 0 {
 		return errors.New("cannot subscribe to an invalid BIGO room")
 	}
 	delay := 2 * time.Second
 	reported := false
 	for ctx.Err() == nil {
-		err := c.roomStatusSession(ctx, source.RoomID)
+		err := c.roomStatusSession(ctx, source.RoomID, notify)
 		if errors.Is(err, ErrRoomEnded) {
 			return err
 		}
 		if ctx.Err() != nil {
 			break
 		}
-		if !reported && report != nil {
+		if (!reported || notify != nil) && report != nil {
 			report(err)
 			reported = true
 		}
@@ -75,7 +79,7 @@ func (c *Client) roomVisitor(ctx context.Context) (roomVisitor, error) {
 		Code int         `json:"code"`
 		Data roomVisitor `json:"data"`
 	}
-	if err := c.request(ctx, http.MethodPost, "/studio/getWebSocketLink", url.Values{"deviceId": {device}}, &response); err != nil {
+	if err := c.requestWithLogin(ctx, http.MethodPost, "/studio/getWebSocketLink", url.Values{"deviceId": {device}}, &response, false); err != nil {
 		return roomVisitor{}, err
 	}
 	v := response.Data
@@ -94,7 +98,7 @@ func (c *Client) roomVisitor(ctx context.Context) (roomVisitor, error) {
 	return v, nil
 }
 
-func (c *Client) roomStatusSession(ctx context.Context, room string) error {
+func (c *Client) roomStatusSession(ctx context.Context, room string, notify func(SoloStatus)) error {
 	visitor, err := c.roomVisitor(ctx)
 	if err != nil {
 		return err
@@ -104,7 +108,7 @@ func (c *Client) roomStatusSession(ctx context.Context, room string) error {
 		return err
 	}
 	defer ws.Close()
-	return receiveRoomStatus(ctx, ws, visitor, room)
+	return receiveRoomStatus(ctx, ws, visitor, room, notify)
 }
 
 func dialRoomStatus(ctx context.Context, endpoint string) (*websocket.Conn, error) {
@@ -170,7 +174,7 @@ func sendRoomStatus(ws *websocket.Conn, uri int, body any) error {
 	return websocket.Message.Send(ws, strconv.Itoa(uri)+string(data))
 }
 
-func receiveRoomStatus(ctx context.Context, ws *websocket.Conn, visitor roomVisitor, room string) error {
+func receiveRoomStatus(ctx context.Context, ws *websocket.Conn, visitor roomVisitor, room string, notify func(SoloStatus)) error {
 	ws.MaxPayloadBytes = 1 << 20
 	stop := context.AfterFunc(ctx, func() { ws.Close() })
 	defer stop()
@@ -185,6 +189,7 @@ func receiveRoomStatus(ctx context.Context, ws *websocket.Conn, visitor roomVisi
 		}
 	}()
 	joined, loginSent, enterSent, pendingEnd := false, false, false, false
+	var pendingNotice *SoloStatus
 	setupDeadline := time.Now().Add(20 * time.Second)
 	for {
 		deadline := setupDeadline
@@ -257,8 +262,11 @@ func receiveRoomStatus(ctx context.Context, ws *websocket.Conn, visitor roomVisi
 				return errors.New("BIGO acknowledged a different room-event subscription")
 			}
 			joined = true
-			if pendingEnd {
+			if pendingEnd || notify != nil && roomStatusText(body["roomStatus"]) == "1" {
 				return ErrRoomEnded
+			}
+			if pendingNotice != nil {
+				notify(*pendingNotice)
 			}
 			done := make(chan struct{})
 			heartbeat = done
@@ -278,10 +286,23 @@ func receiveRoomStatus(ctx context.Context, ws *websocket.Conn, visitor roomVisi
 					}
 				}
 			}()
+		case 2584:
+			if notify != nil && enterSent {
+				if status, ok := hostNotice(body, room); ok {
+					if joined {
+						notify(status)
+					} else {
+						pendingNotice = &status
+					}
+				}
+			}
 		case 3608:
 			// This connection joined exactly one room. Reject an explicitly
 			// different room; older status frames omit the room ID.
-			if !enterSent || len(body["roomId"]) > 0 && roomStatusText(body["roomId"]) != room {
+			if !enterSent || !matchesRoom(body, room) {
+				continue
+			}
+			if notify != nil && roomStatusText(body["roomStatus"]) != "1" {
 				continue
 			}
 			switch roomStatusText(body["roomStatus"]) {

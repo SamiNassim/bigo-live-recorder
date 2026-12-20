@@ -75,7 +75,10 @@ type item struct {
 	retryUntil        time.Time
 	lastSignal        time.Time
 	signalVersion     uint64
+	identifiedSignal  bool
 	lastAttributed    time.Time
+	solo              *soloWatch
+	endedRoom         string
 	handle            activeRecording
 	recordCancel      context.CancelFunc
 	unsubscribe       func()
@@ -176,6 +179,11 @@ func (e *Engine) startRecording(ctx context.Context, streamer state.Streamer, so
 		},
 	}
 	if e.wantsNative(streamer, cfg) {
+		if events, ok := e.client.(soloRoomClient); ok && !stream.RoomKind.MultiGuest() {
+			recovery.WatchSolo = func(mediaCtx context.Context, current bigo.Stream) func() bigo.SoloStatus {
+				return e.watchSolo(mediaCtx, streamer.ID, current, events)
+			}
+		}
 		recovery.Origin = func(ctx context.Context, current bigo.Stream) (bigo.Stream, error) {
 			return e.client.(nativeStreamClient).OriginStream(ctx, current, e.hub)
 		}
@@ -336,6 +344,9 @@ func (e *Engine) SaveConfig(c state.Config) error {
 	e.configure(c)
 	e.mu.Lock()
 	for _, it := range e.items {
+		if previousProxy != c.Proxy || !c.NativeListening || it.handle == nil && it.recordCancel == nil {
+			it.stopSolo()
+		}
 		if previousProxy != c.Proxy && it.recordCancel != nil {
 			it.recordCancel()
 			if it.handle != nil {
@@ -453,6 +464,7 @@ func (e *Engine) SetMonitoringPaused(id string, paused bool) error {
 }
 
 func stopRecording(it *item) {
+	it.stopSolo()
 	if it.handle != nil {
 		it.row.Status = "Finalizing"
 		it.handle.Stop()
@@ -681,6 +693,7 @@ func (e *Engine) reconcile() {
 	for id, it := range e.items {
 		if !seen[id] {
 			delete(e.startupTargets, id)
+			it.stopSolo()
 			if it.handle == nil && it.recordCancel != nil {
 				it.recordCancel()
 			}
@@ -740,6 +753,9 @@ func (e *Engine) next() string {
 		if it.row.Streamer.Paused || it.handle != nil {
 			continue
 		}
+		if it.solo != nil && it.solo.status == bigo.SoloAway && !it.pending && !it.solo.gap {
+			continue
+		}
 		if !eligible(cfg, it.initial, it.pending) {
 			continue
 		}
@@ -772,17 +788,26 @@ func (e *Engine) listen(ctx context.Context, id string, ch <-chan bigolistener.N
 			}
 			e.mu.Lock()
 			it := e.items[id]
-			if it != nil && (it.handle == nil || it.row.Streamer.RecordingPaused) && !it.row.Streamer.Paused &&
-				(time.Since(it.lastSignal) > 30*time.Second || n.Attributed && time.Since(it.lastAttributed) > 30*time.Second) {
+			if it != nil && (it.handle == nil || it.solo != nil || it.row.Streamer.RecordingPaused) && !it.row.Streamer.Paused &&
+				(it.solo != nil || time.Since(it.lastSignal) > 30*time.Second || n.Attributed && time.Since(it.lastAttributed) > 30*time.Second) {
 				it.lastSignal = time.Now()
 				it.signalVersion++
+				it.identifiedSignal = n.Attributed
+				if it.solo != nil {
+					it.solo.signal = true
+					it.solo.identified = it.solo.identified || it.identifiedSignal
+				}
 				if n.Attributed {
 					it.lastAttributed = it.lastSignal
 				}
 				it.pending = true
 				it.retryUntil = time.Now().Add(2 * time.Minute)
-				it.row.NextCheck = time.Now()
-				if n.Attributed {
+				if it.handle == nil {
+					it.row.NextCheck = time.Now()
+				}
+				if n.Attributed && it.handle != nil {
+					e.log.Write("INFO", id, "Native live signal queued until the current recording finishes.")
+				} else if n.Attributed {
 					message := "Native live signal received; verifying playback"
 					if it.row.Streamer.RecordingPaused {
 						message = "Native live signal received; checking presence (recording paused)"
@@ -809,6 +834,7 @@ func (e *Engine) check(id string) {
 	presenceOnly := it.row.Streamer.RecordingPaused
 	target := it.row.Streamer
 	signalAtStart := it.signalVersion
+	watchAtStart := it.solo
 	e.mu.Unlock()
 	var stream bigo.Stream
 	var err error
@@ -850,6 +876,11 @@ func (e *Engine) check(id string) {
 	}
 	it.row.Streamer.RecordingPaused = current.Streamers[at].RecordingPaused
 	it.row.Streamer.SkipMultiGuest = current.Streamers[at].SkipMultiGuest
+	// A host return may overtake a stale check triggered by another live notice.
+	if watchAtStart != nil && it.solo != watchAtStart && !it.initial && !it.row.Streamer.RecordingPaused {
+		it.row.NextCheck = time.Now()
+		return
+	}
 	it.initial = true
 	it.row.LastCheck = time.Now()
 	it.row.NextCheck = time.Now().Add(interval(cfg, it.row.Streamer.LowPriority))
@@ -913,6 +944,9 @@ func (e *Engine) check(id string) {
 		}
 		return
 	}
+	if it.resolveSolo(stream, signalAtStart) {
+		return
+	}
 	it.row.Error = ""
 	it.bootstrapFailures = 0
 	it.row.RoomKind = stream.RoomKind
@@ -963,6 +997,13 @@ func (e *Engine) check(id string) {
 		canceled := recordCtx.Err() != nil
 		recordCancel()
 		it.recordCancel = nil
+		if !canceled && it.solo != nil && it.solo.status != bigo.SoloLive && !it.solo.gap {
+			it.finishSolo()
+			return
+		}
+		if canceled || it.solo != nil && !it.solo.gap {
+			it.stopSolo()
+		}
 		if canceled {
 			it.initial = false
 			it.row.Status = "Waiting"
@@ -1005,6 +1046,9 @@ func (e *Engine) check(id string) {
 			fmt.Sprintf("Recording startup failed after %s. %s", time.Since(started).Round(time.Millisecond), recordingSettings(streamer, cfg)), startErr)
 		return
 	}
+	if it.solo != nil && it.solo.gap {
+		it.stopSolo()
+	}
 	it.handle = h
 	it.recordNotified = false
 	var broadcast state.Broadcast
@@ -1018,8 +1062,14 @@ func (e *Engine) check(id string) {
 	}
 	it.pausedRoom = ""
 	it.config = cfg
-	it.pending = false
-	it.retryUntil = time.Time{}
+	it.endedRoom = ""
+	if it.solo != nil && it.signalVersion != signalAtStart {
+		it.solo.signal = true
+		it.solo.identified = it.solo.identified || it.identifiedSignal
+	} else {
+		it.pending = false
+		it.retryUntil = time.Time{}
+	}
 	it.row.Status = "Recording"
 	it.row.StartedAt = recordingClockStart(h)
 	it.row.Path = h.File()
@@ -1126,6 +1176,13 @@ func (e *Engine) completed(it *item) {
 	}
 	// One end-of-recording verification can recover an interrupted HLS session.
 	it.initial = false
+	if it.solo != nil {
+		if immediate || e.ctx.Err() != nil || (it.solo.status == bigo.SoloLive && !it.pending && !it.solo.returned) {
+			it.stopSolo()
+		} else {
+			it.finishSolo()
+		}
+	}
 }
 
 func (e *Engine) fileChanges(it *item) {

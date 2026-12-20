@@ -31,7 +31,9 @@ type StreamRecovery struct {
 	// RoomEnd waits for an explicit room-status push. It must not infer the
 	// end from media silence or periodically request the broadcaster's status.
 	RoomEnd func(context.Context, Stream) error
-	stopHLS func() bool
+	// WatchSolo starts once Origin media is ready, including a switch from web playback.
+	WatchSolo func(context.Context, Stream) func() SoloStatus
+	stopHLS   func() bool
 }
 
 func (r StreamRecovery) reportError(level, message string, cause error) {

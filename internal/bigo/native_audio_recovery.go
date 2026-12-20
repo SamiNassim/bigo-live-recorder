@@ -14,6 +14,11 @@ const nativeAudioRecoveryVideoAge = 2 * time.Second
 const nativeAudioRecoveryMaxLagMS = 1000
 const nativeAudioRecoveryMaxLeadMS = 5000
 
+func audioTrackFailed(err error) bool {
+	var failed *nativeTrackFailure
+	return errors.As(err, &failed) && failed.conn != nil && !failed.conn.video
+}
+
 func (s *nativeMediaSession) canRecoverAudio(err error) bool {
 	var failed *nativeTrackFailure
 	if s.video == nil || !errors.As(err, &failed) || failed.conn == nil || failed.conn.video {
@@ -37,7 +42,7 @@ func (c *nativeCapture) recoverAudio(source *Stream, session *nativeMediaSession
 	started := time.Now()
 	c.recovery.Log("WARN", "Origin audio interrupted. Keeping video open.", "Trying the current room's audio route while continuing to record video.", cause)
 	fresh, err := c.tryAudio(*source, session, order, started, false)
-	if err != nil && c.recovery.Room != nil && source.RoomID != "" && source.RoomID != "0" &&
+	if err != nil && c.soloState() == SoloLive && c.recovery.Room != nil && source.RoomID != "" && source.RoomID != "0" &&
 		session.ctx.Err() == nil && session.videoRecentlyPlayable(time.Now()) &&
 		!fault.RequiresAction(err) && !errors.Is(err, errNativeMediaOrderClock) {
 		var failed *nativeTrackFailure
