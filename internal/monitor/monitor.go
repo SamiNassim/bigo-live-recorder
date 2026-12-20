@@ -82,7 +82,7 @@ type item struct {
 	subUID            uint32
 	bootstrapFailures int
 	config            state.Config
-	audioRoom         string
+	pausedRoom        string
 	recordNotified    bool
 	broadcastID       string
 	segmented         bool
@@ -148,6 +148,20 @@ func (e *Engine) startRecording(ctx context.Context, streamer state.Streamer, so
 			e.finishRoom(streamer.ID, source.RoomID)
 		}
 		return nil, err
+	}
+	if stream.RoomKind.MultiGuest() {
+		// Publish the resolved mode before opening any media so an edit
+		// during startup can cancel a guest capture without touching a solo one.
+		e.mu.Lock()
+		it := e.items[streamer.ID]
+		if it != nil {
+			it.row.RoomKind = stream.RoomKind
+			streamer.SkipMultiGuest = it.row.Streamer.SkipMultiGuest
+		}
+		e.mu.Unlock()
+		if streamer.SkipMultiGuest {
+			return nil, excludedRoom(stream.RoomKind)
+		}
 	}
 	recovery := bigo.StreamRecovery{
 		// Recovery is called only after a media error or stall, never while
@@ -376,32 +390,40 @@ func (e *Engine) Edit(id string, change func(*state.Streamer)) error {
 		}
 		return errors.New("streamer no longer exists")
 	})
-	if err == nil && (before.Paused != after.Paused || before.RecordingPaused != after.RecordingPaused) {
+	pauseChanged := before.Paused != after.Paused || before.RecordingPaused != after.RecordingPaused
+	if err == nil && (pauseChanged || before.SkipMultiGuest != after.SkipMultiGuest) {
 		e.mu.Lock()
 		if it := e.items[id]; it != nil {
-			it.row.Streamer.Paused = after.Paused
-			it.row.Streamer.RecordingPaused = after.RecordingPaused
-			it.initial = false
-			it.pending = false
-			it.bootstrapFailures = 0
-			it.retryUntil = time.Time{}
-			it.row.Error = ""
-			it.row.NextCheck = time.Now()
-			if after.Paused || after.RecordingPaused {
-				stopRecording(it)
-			}
-			if it.handle == nil {
-				it.row.Status = "Waiting"
-				if after.Paused {
-					it.row.Status = "Monitoring paused"
-					it.row.NextCheck = time.Time{}
-				}
+			it.row.Streamer.SkipMultiGuest = after.SkipMultiGuest
+			if pauseChanged || (it.row.RoomKind.MultiGuest() && !after.Paused && !after.RecordingPaused) {
+				applyPause(it, after)
 			}
 		}
 		e.mu.Unlock()
 	}
 	e.wakeUp()
 	return err
+}
+
+func applyPause(it *item, after state.Streamer) {
+	it.row.Streamer.Paused = after.Paused
+	it.row.Streamer.RecordingPaused = after.RecordingPaused
+	it.initial = false
+	it.pending = false
+	it.bootstrapFailures = 0
+	it.retryUntil = time.Time{}
+	it.row.Error = ""
+	it.row.NextCheck = time.Now()
+	if after.Paused || recordingPaused(after, it.row.RoomKind) {
+		stopRecording(it)
+	}
+	if it.handle == nil {
+		it.row.Status = "Waiting"
+		if after.Paused {
+			it.row.Status = "Monitoring paused"
+			it.row.NextCheck = time.Time{}
+		}
+	}
 }
 
 // SetRecordingPaused changes only automatic recording, not the subscription or
@@ -631,7 +653,7 @@ func (e *Engine) reconcile() {
 			}
 			continue
 		}
-		if s.RecordingPaused && it.handle != nil {
+		if it.handle != nil && recordingPaused(s, it.row.RoomKind) {
 			stopRecording(it)
 		}
 		if !cfg.NativeListening && it.unsubscribe != nil {
@@ -827,6 +849,7 @@ func (e *Engine) check(id string) {
 		return
 	}
 	it.row.Streamer.RecordingPaused = current.Streamers[at].RecordingPaused
+	it.row.Streamer.SkipMultiGuest = current.Streamers[at].SkipMultiGuest
 	it.initial = true
 	it.row.LastCheck = time.Now()
 	it.row.NextCheck = time.Now().Add(interval(cfg, it.row.Streamer.LowPriority))
@@ -895,7 +918,7 @@ func (e *Engine) check(id string) {
 	it.row.RoomKind = stream.RoomKind
 	if stream.Alive != 1 {
 		it.row.RoomKind = bigo.RoomUnknown
-		it.audioRoom = ""
+		it.pausedRoom = ""
 		it.row.Status = "Offline"
 		if it.pending && it.signalVersion != signalAtStart {
 			// A newer signal arrived during this request. Its resolution
@@ -907,13 +930,13 @@ func (e *Engine) check(id string) {
 		}
 		return
 	}
-	if stream.RoomKind == bigo.RoomAudioMultiGuest && it.row.Streamer.RecordingPaused {
-		e.audioRoomLocked(it, stream.RoomID)
+	if stream.RoomKind.MultiGuest() && recordingPaused(it.row.Streamer, stream.RoomKind) {
+		e.pausedRoomLocked(it, stream.RoomID)
 		return
 	}
 	if it.row.Streamer.RecordingPaused {
 		if stream.RoomStatus != 4 {
-			it.audioRoom = ""
+			it.pausedRoom = ""
 		}
 		it.row.Status = "Live"
 		it.pending = false
@@ -944,6 +967,17 @@ func (e *Engine) check(id string) {
 			it.initial = false
 			it.row.Status = "Waiting"
 			it.row.NextCheck = time.Now()
+			return
+		}
+		if kind, ok := startErr.(excludedRoom); ok {
+			it.row.RoomKind = bigo.RoomKind(kind)
+			if it.row.Streamer.SkipMultiGuest {
+				e.pausedRoomLocked(it, stream.RoomID)
+			} else {
+				it.initial = false
+				it.row.Status = "Waiting"
+				it.row.NextCheck = time.Now()
+			}
 			return
 		}
 		if errors.Is(startErr, bigo.ErrRoomEnded) {
@@ -982,7 +1016,7 @@ func (e *Engine) check(id string) {
 	if source, ok := h.(interface{ RoomKind() bigo.RoomKind }); ok {
 		it.row.RoomKind = source.RoomKind()
 	}
-	it.audioRoom = ""
+	it.pausedRoom = ""
 	it.config = cfg
 	it.pending = false
 	it.retryUntil = time.Time{}
@@ -998,7 +1032,7 @@ func (e *Engine) check(id string) {
 		it.row.Status = "Waiting for guest media"
 		current = e.store.Data()
 		at = slices.IndexFunc(current.Streamers, func(s state.Streamer) bool { return s.ID == id })
-		if at < 0 || current.Streamers[at].Paused || current.Streamers[at].RecordingPaused || recordCtx.Err() != nil {
+		if at < 0 || current.Streamers[at].Paused || recordingPaused(current.Streamers[at], it.row.RoomKind) || recordCtx.Err() != nil {
 			h.Stop()
 			it.row.Status = "Finalizing"
 		}
@@ -1025,7 +1059,7 @@ func (e *Engine) check(id string) {
 	})
 	current = e.store.Data()
 	at = slices.IndexFunc(current.Streamers, func(s state.Streamer) bool { return s.ID == id })
-	if at < 0 || current.Streamers[at].Paused || current.Streamers[at].RecordingPaused || recordCtx.Err() != nil || e.store.Config().Proxy != cfg.Proxy {
+	if at < 0 || current.Streamers[at].Paused || recordingPaused(current.Streamers[at], it.row.RoomKind) || recordCtx.Err() != nil || e.store.Config().Proxy != cfg.Proxy {
 		h.Stop()
 		it.row.Status = "Finalizing"
 		return

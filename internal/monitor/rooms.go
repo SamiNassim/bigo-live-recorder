@@ -17,12 +17,18 @@ func (e *Engine) inspectRoom(ctx context.Context, id string, source bigo.Stream,
 	client, ok := e.client.(nativeRoomClient)
 	// Web status 4 identifies an app-only room, not its subtype. Only explicit
 	// native flags can establish that it is an audio-only multi-guest room.
-	if !ok || !cfg.NativeListening || source.Alive != 1 || source.RoomStatus != 4 || source.UID == 0 {
+	if !ok || !cfg.NativeListening || source.Alive != 1 || source.UID == 0 {
 		return source
 	}
 	e.mu.Lock()
 	it := e.items[id]
 	if it == nil || it.row.Streamer.Paused {
+		e.mu.Unlock()
+		return source
+	}
+	// Origin playback resolves the flags itself. For web quality, check
+	// the flags here when the streamer excludes multi-guest rooms.
+	if source.RoomStatus != 4 && (!it.row.Streamer.SkipMultiGuest || e.wantsNative(it.row.Streamer, cfg) || it.row.Streamer.RecordingPaused) {
 		e.mu.Unlock()
 		return source
 	}
@@ -37,15 +43,23 @@ func (e *Engine) inspectRoom(ctx context.Context, id string, source bigo.Stream,
 	return source
 }
 
-func (e *Engine) audioRoomLocked(it *item, room string) {
+// Native playback can identify a multi-guest room after the web check.
+type excludedRoom bigo.RoomKind
+
+func (excludedRoom) Error() string { return "multi-guest recording disabled" }
+
+func recordingPaused(s state.Streamer, kind bigo.RoomKind) bool {
+	return s.RecordingPaused || (s.SkipMultiGuest && kind.MultiGuest())
+}
+
+func (e *Engine) pausedRoomLocked(it *item, room string) {
 	it.row.Status = "Live"
-	it.row.RoomKind = bigo.RoomAudioMultiGuest
 	it.row.Error = ""
 	it.row.Live = true
 	it.pending = false
 	it.retryUntil = time.Time{}
-	if it.audioRoom != room || it.audioRoom == "" {
-		e.log.Write("INFO", it.row.Streamer.ID, "Live in an audio-only multi-guest room. Recording is paused; monitoring remains enabled.")
-		it.audioRoom = room
+	if it.pausedRoom != room || it.pausedRoom == "" {
+		e.log.Write("INFO", it.row.Streamer.ID, "Live in a multi-guest room. Recording is paused. Monitoring remains enabled.")
+		it.pausedRoom = room
 	}
 }

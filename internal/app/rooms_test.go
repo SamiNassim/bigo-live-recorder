@@ -1,6 +1,7 @@
 package app
 
 import (
+	"slices"
 	"testing"
 
 	"bigo-live-recorder/internal/bigo"
@@ -35,5 +36,29 @@ func TestAudioMultiGuestRoomIsVisibleAsLive(t *testing.T) {
 	tt.Frame()
 	if tt.HasText("Multi-guest room") || !tt.HasText("Normal room") || !tt.HasText("●  Recording") {
 		t.Fatal("room type was not cleared for video recording")
+	}
+}
+
+func TestMultiGuestRecordingMenu(t *testing.T) {
+	a := accountFixture(t)
+	a.snapshot.Rows = []monitor.Row{{Streamer: state.Streamer{ID: "demo-room"}, Status: "Live", Live: true, RoomKind: bigo.RoomHybridMultiGuest}}
+	tt := ui.NewTester(a.view, 1050, 650)
+	for _, skip := range []bool{false, true} {
+		a.snapshot.Rows[0].Streamer.SkipMultiGuest = skip
+		tt.Frame()
+		if tt.HasText("Multi-guest disabled") != skip {
+			t.Fatal(tt.Texts())
+		}
+		if err := tt.Click("Actions for demo-room"); err != nil {
+			t.Fatal(err)
+		}
+		action := "Disable multi-guest recording"
+		if skip {
+			action = "Enable multi-guest recording"
+		}
+		if !slices.Contains(tt.Menu(), action) || !slices.Contains(tt.Menu(), "Pause recording") {
+			t.Fatal(tt.Menu())
+		}
+		tt.CloseMenu()
 	}
 }

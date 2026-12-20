@@ -217,6 +217,12 @@ Open the **…** menu beside a streamer:
   Monitoring stays active, so the app can still show the last checked live/offline
   status. **Resume recording** checks immediately and starts a new file if live,
   even during the same broadcast. You do not need to remove and re-add the streamer.
+- **Disable multi-guest recording** finishes any active multi-guest recording
+  for this streamer and skips both audio-only and video multi-guest rooms.
+  Monitoring and normal recordings continue unchanged. Choose **Enable
+  multi-guest recording** to allow these rooms again. The app uses native BIGO
+  room flags to identify them. If the room type is unknown, including in
+  polling-only mode, the normal recording rules apply.
 - **Pause monitoring** stops checks and native subscriptions for that streamer,
   and finishes any active recording. **Resume monitoring** starts checks again.
 

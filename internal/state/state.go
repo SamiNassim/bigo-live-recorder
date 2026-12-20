@@ -79,6 +79,7 @@ type Streamer struct {
 	Avatar          string    `json:"avatar,omitempty"`
 	Paused          bool      `json:"paused"`
 	RecordingPaused bool      `json:"recording_paused,omitempty"`
+	SkipMultiGuest  bool      `json:"skip_multi_guest,omitempty"`
 	LowPriority     bool      `json:"low_priority"`
 	Quality         string    `json:"quality,omitempty"`
 	AddedAt         time.Time `json:"added_at"`

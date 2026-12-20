@@ -108,3 +108,121 @@ func TestUnidentifiedAppRoomKeepsNormalRecordingPath(t *testing.T) {
 		})
 	}
 }
+
+func TestSkipMultiGuestDoesNotInterruptNormalRecording(t *testing.T) {
+	store, log := fixture(t, false, false)
+	var starts atomic.Int64
+	client := &fakeClient{}
+	e := newEngine(store, log, client, func(context.Context, state.Streamer, bigo.Stream, state.Config) (activeRecording, error) {
+		return testRecording(&starts), nil
+	})
+	defer e.Close()
+	waitFor(t, func() bool { return e.Snapshot().Recording == 1 })
+	for _, skip := range []bool{true, false} {
+		if err := e.Edit("test", func(s *state.Streamer) { s.SkipMultiGuest = skip }); err != nil {
+			t.Fatal(err)
+		}
+		row := e.Snapshot().Rows[0]
+		if row.Status != "Recording" || row.Streamer.SkipMultiGuest != skip || starts.Load() != 1 || client.calls.Load() != 1 {
+			t.Fatal(row)
+		}
+	}
+}
+
+func TestSkipMultiGuestStopsAndResumes(t *testing.T) {
+	for _, kind := range []bigo.RoomKind{bigo.RoomAudioMultiGuest, bigo.RoomHybridMultiGuest} {
+		t.Run(map[bigo.RoomKind]string{bigo.RoomAudioMultiGuest: "audio", bigo.RoomHybridMultiGuest: "video"}[kind], func(t *testing.T) {
+			store, log := fixture(t, true, false)
+			cfg := store.Config()
+			cfg.Cookie = "synthetic-cookie"
+			if err := store.SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			source := sourceFixture()
+			source.RoomStatus = 4
+			client := &roomSourceClient{roomKind: func(context.Context, bigo.Stream) (bigo.RoomKind, error) { return kind, nil }}
+			client.check = func(context.Context, string) (bigo.Stream, error) { return source, bigo.ErrURLWithheld }
+			var starts atomic.Int64
+			e := newEngine(store, log, client, func(context.Context, state.Streamer, bigo.Stream, state.Config) (activeRecording, error) {
+				return testRecording(&starts), nil
+			})
+			defer e.Close()
+			waitFor(t, func() bool { return e.Snapshot().Recording == 1 })
+			if err := e.Edit("test", func(s *state.Streamer) { s.SkipMultiGuest = true }); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return e.Snapshot().Rows[0].Status == "Live" })
+			row := e.Snapshot().Rows[0]
+			if !row.Live || row.RoomKind != kind || row.Streamer.RecordingPaused || row.Streamer.Paused || e.next() != "" || starts.Load() != 1 || !store.Data().Streamers[0].SkipMultiGuest {
+				t.Fatal(row)
+			}
+			if err := e.Edit("test", func(s *state.Streamer) { s.SkipMultiGuest = false }); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return e.Snapshot().Recording == 1 && starts.Load() == 2 })
+		})
+	}
+}
+
+func TestSkipMultiGuestDetectedDuringNativePlayback(t *testing.T) {
+	store, log := fixture(t, true, false)
+	cfg := store.Config()
+	cfg.Cookie = "synthetic-cookie"
+	cfg.StreamQuality = "origin"
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(d *state.Data) error { d.Streamers[0].SkipMultiGuest = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	client := &sourceClient{check: func(context.Context, string) (bigo.Stream, error) { return sourceFixture(), nil }, native: func(_ context.Context, s bigo.Stream) (bigo.Stream, error) {
+		s.RoomKind = bigo.RoomHybridMultiGuest
+		return s, nil
+	}}
+	e := newEngine(store, log, client, nil)
+	defer e.Close()
+	waitFor(t, func() bool { rows := e.Snapshot().Rows; return len(rows) == 1 && rows[0].Status == "Live" })
+	if e.Snapshot().Rows[0].RoomKind != bigo.RoomHybridMultiGuest || len(store.Data().Broadcasts) != 0 || e.next() != "" {
+		t.Fatal("excluded room started a broadcast or scheduled a retry")
+	}
+}
+
+func TestSkipMultiGuestAllowsNextNormalRoomOnNativeEvent(t *testing.T) {
+	store, log := fixture(t, true, false)
+	cfg := store.Config()
+	cfg.Cookie = "synthetic-cookie"
+	cfg.StreamQuality = "auto"
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(d *state.Data) error { d.Streamers[0].SkipMultiGuest = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := state.Open(store.Directory())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var solo atomic.Bool
+	client := &roomSourceClient{roomKind: func(context.Context, bigo.Stream) (bigo.RoomKind, error) {
+		if solo.Load() {
+			return bigo.RoomUnknown, nil
+		}
+		return bigo.RoomHybridMultiGuest, nil
+	}}
+	client.check = func(context.Context, string) (bigo.Stream, error) { return sourceFixture(), nil }
+	var starts atomic.Int64
+	e := newEngine(reopened, log, client, func(context.Context, state.Streamer, bigo.Stream, state.Config) (activeRecording, error) {
+		return testRecording(&starts), nil
+	})
+	defer e.Close()
+	waitFor(t, func() bool { rows := e.Snapshot().Rows; return len(rows) == 1 && rows[0].Status == "Live" })
+	solo.Store(true)
+	events := make(chan bigolistener.Notification, 1)
+	go e.listen(e.ctx, "test", events)
+	events <- bigolistener.Notification{Attributed: true}
+	waitFor(t, func() bool { return e.Snapshot().Recording == 1 })
+	row := e.Snapshot().Rows[0]
+	if !row.Streamer.SkipMultiGuest || row.RoomKind.MultiGuest() || starts.Load() != 1 {
+		t.Fatal(row)
+	}
+}

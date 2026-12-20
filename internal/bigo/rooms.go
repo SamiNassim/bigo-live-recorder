@@ -22,6 +22,10 @@ const (
 	RoomHybridMultiGuest
 )
 
+func (k RoomKind) MultiGuest() bool {
+	return k == RoomAudioMultiGuest || k == RoomHybridMultiGuest
+}
+
 func (r pJoinChannelRes) roomKind() RoomKind {
 	const multiGuest, voice = 1 << 2, 1 << 4
 	if r.flags&(multiGuest|voice) == multiGuest|voice {

@@ -91,14 +91,17 @@ func (a *application) streamers(c *ui.Context) {
 						if audioRoom {
 							detail += "\n" + a.tr("Audio-only multi-guest room. Each speaker's original audio is saved separately when recording is enabled.")
 						}
-						if cfg.NativeListening && !cfg.PollingBackup && r.Streamer.RecordingPaused {
+						excluded := r.Streamer.SkipMultiGuest && r.RoomKind.MultiGuest()
+						if cfg.NativeListening && !cfg.PollingBackup && (r.Streamer.RecordingPaused || excluded) {
 							if label == "Live" {
 								label = "Live (last check)"
 							}
 							detail += "\n" + a.tr("Native-only presence is last confirmed status; it is updated on events, not continuously polled.")
 						}
 						ui.Text(c, "●  "+a.tr(label)).FontSize(12).TextColor(color).SingleLine().Tooltip(detail)
-						if audioRoom {
+						if excluded {
+							ui.Text(c, a.tr("Multi-guest disabled")).FontSize(10).TextColor(t.Warning).SingleLine()
+						} else if audioRoom {
 							ui.Text(c, a.tr("Multi-guest room")).FontSize(10).TextColor(t.TextMuted).SingleLine().Tooltip(a.tr("Audio-only room. Each speaker's original audio is saved separately."))
 						} else if r.RoomKind == bigo.RoomHybridMultiGuest {
 							ui.Text(c, a.tr("Multi-guest room")).FontSize(10).TextColor(t.TextMuted).SingleLine().Tooltip(a.tr("Each participant's original video and audio are saved separately."))
@@ -181,6 +184,15 @@ func (a *application) streamMenu(m *ui.Menu, r monitor.Row) {
 			}
 			a.update(func() { a.toasts = append(a.toasts, message) })
 			return nil
+		})
+	}
+	guestAction := "Disable multi-guest recording"
+	if s.SkipMultiGuest {
+		guestAction = "Enable multi-guest recording"
+	}
+	if m.Item(a.tr(guestAction)).Disabled(a.preview).Chosen() {
+		a.work(func() error {
+			return a.engine.Edit(s.ID, func(v *state.Streamer) { v.SkipMultiGuest = !s.SkipMultiGuest })
 		})
 	}
 	if m.Item(a.tr(pause)).Disabled(a.preview).Chosen() {
