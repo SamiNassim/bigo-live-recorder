@@ -106,7 +106,20 @@ func Start(parent context.Context, s state.Streamer, source bigo.Stream, cfg sta
 	if options.Broadcast.ID != "" {
 		capture = participantCapture{Capture: capture, broadcast: options.Broadcast}
 	}
-	h, err := startCapture(ctx, cancel, ffmpeg, s, cfg, capture, recovery.Report)
+	var writer captureOptions
+	if recovery.WatchSolo != nil && recovery.Room != nil {
+		writer.reopen = func(ctx context.Context, solo bigo.SoloSubscription) (bigo.Capture, error) {
+			fresh, err := recovery.ReopenSolo(ctx, source, solo, splitInterval)
+			if err != nil {
+				return nil, err
+			}
+			if options.Broadcast.ID != "" {
+				fresh = participantCapture{Capture: fresh, broadcast: options.Broadcast}
+			}
+			return withSizeLimit(ctx, ffmpeg, cfg, fresh), nil
+		}
+	}
+	h, err := startCapture(ctx, cancel, ffmpeg, s, cfg, capture, recovery.Report, writer)
 	if h != nil {
 		h.roomKind = source.RoomKind
 		h.broadcast = options.Broadcast
@@ -117,11 +130,16 @@ func Start(parent context.Context, s state.Streamer, source bigo.Stream, cfg sta
 	return h, err
 }
 
-func startCapture(ctx context.Context, cancel context.CancelFunc, ffmpeg string, s state.Streamer, cfg state.Config, capture bigo.Capture, report func(string, string), settings ...captureOptions) (*Handle, error) {
+func withSizeLimit(ctx context.Context, ffmpeg string, cfg state.Config, capture bigo.Capture) bigo.Capture {
 	if cfg.SplitBytes > 0 {
 		sizeCtx, sizeCancel := context.WithCancel(ctx)
 		capture = &sizeCapture{ctx: sizeCtx, cancel: sizeCancel, ffmpeg: ffmpeg, source: capture}
 	}
+	return capture
+}
+
+func startCapture(ctx context.Context, cancel context.CancelFunc, ffmpeg string, s state.Streamer, cfg state.Config, capture bigo.Capture, report func(string, string), settings ...captureOptions) (*Handle, error) {
+	capture = withSizeLimit(ctx, ffmpeg, cfg, capture)
 	part, err := capture.Next(ctx)
 	if err != nil {
 		cancel()
@@ -144,6 +162,9 @@ func recordingArgs(stream io.ReadCloser, path string) []string {
 	return append(recordingInputArgs(stream), "-f", "matroska", "-cluster_time_limit", "1000", "-cluster_size_limit", "1048576", "-flush_packets", "1", path)
 }
 
+const nativeVideoTimestamps = "setts=pts='if(eq(PTS,NOPTS),if(eq(DTS,NOPTS),if(eq(PREV_OUTPTS,NOPTS),0,PREV_OUTPTS+max(1,DURATION)),DTS),PTS)'" +
+	":dts='if(eq(DTS,NOPTS),if(eq(PREV_OUTDTS,NOPTS),if(eq(PTS,NOPTS),0,PTS),PREV_OUTDTS+1),DTS)'"
+
 func recordingInputArgs(stream io.ReadCloser) []string {
 	args := []string{"-hide_banner", "-loglevel", "warning", "-nostats", "-n"}
 	clock, ok := stream.(interface{ NativeTimestamps() bool })
@@ -155,7 +176,12 @@ func recordingInputArgs(stream io.ReadCloser) []string {
 		args = append(args, "-copyts", "-start_at_zero", "-f", "mpegts")
 	}
 	args = append(args, "-i", "pipe:0", "-map", "0:v?", "-map", "0:a?", "-c", "copy")
-	if !native {
+	if native {
+		// The HEVC parser may split a timestamped TS payload into several
+		// packets. Repair missing timestamps after parsing, before Matroska.
+		// Leave valid presentation order (including B-frames) intact.
+		args = append(args, "-bsf:v", nativeVideoTimestamps)
+	} else {
 		// The web feed can have a stray video PTS even when DTS is continuous.
 		// Use DTS when PTS leads by over ten seconds. FFmpeg uses MinInt64
 		// for a missing timestamp.

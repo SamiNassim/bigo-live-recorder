@@ -259,6 +259,11 @@ see when it was last verified. Pausing recording does not enable extra polling.
   notice lets incoming media finish before closing the file.
   A new live notification is queued even while the old file is finishing.
   If the event connection drops, normal recovery applies.
+- Origin repairs missing video packet timestamps before writing MKV files.
+  If FFmpeg still stops while the host is away, the recorder keeps the
+  partial file and listens for the host to return. It then tries to open a
+  new file directly in the same room, without waiting behind regular checks.
+  The log shows recovery timing and room changes.
 - During a temporary playback interruption, the app reconnects and renews playback
   access while keeping the same recording file open when compatible media returns.
   If recovery fails or requires another video codec, it finishes the file and

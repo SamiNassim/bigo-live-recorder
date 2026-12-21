@@ -189,7 +189,7 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 			}
 			if attempt == 0 {
 				if resumed {
-					c.recovery.Log("INFO", "Reconnecting Origin with the recording open.", "", nil)
+					c.recovery.Log("INFO", "Reconnecting Origin with the recording open.", c.solo.returnDelay(), nil)
 				} else {
 					c.recovery.Log("WARN", "Origin stream interrupted. Reconnecting…", "Reopening both Origin media sockets while keeping the recording open.", err)
 				}
@@ -256,6 +256,9 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 				}
 				err = reconnect.failure("source selection", errors.New("BIGO native source is unavailable"))
 				continue
+			}
+			if resumed {
+				c.recovery.Log("INFO", "Confirmed the same room. Opening Origin media.", c.solo.returnDelay(), nil)
 			}
 			next, openErr := openNativeMediaSession(c.ctx, fresh, c.recovery.Report)
 			if openErr != nil {
@@ -453,7 +456,7 @@ func (c *nativeCapture) Next(ctx context.Context) (*CapturePart, error) {
 	waiting = nil
 	request := &atomic.Bool{}
 	go c.writePart(writer, done, codec, config, noAudio, request)
-	return &CapturePart{ReadCloser: reader, Reason: reason, Native: true, RequestSplit: func() { request.Store(true) }}, nil
+	return &CapturePart{ReadCloser: reader, Reason: reason, Native: true, Solo: c.solo, RequestSplit: func() { request.Store(true) }}, nil
 }
 
 func (c *nativeCapture) rememberVideo(f nativeMediaFrame) error {

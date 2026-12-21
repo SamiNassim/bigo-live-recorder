@@ -512,3 +512,55 @@ func TestMKVResolutionChangesKeepAllFrames(t *testing.T) {
 		})
 	}
 }
+
+func TestSoloWriterExitKeepsHandleAndOpensNewFile(t *testing.T) {
+	ffmpeg, err := FindFFmpeg("")
+	if err != nil {
+		t.Skip("FFmpeg is not installed")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	source := fileFixture(t, ffmpeg, "libx264", "64x96")
+	// A broken media pipe causes the first writer to exit with an error.
+	reader, writer := io.Pipe()
+	first := &bigo.CapturePart{Native: true, ReadCloser: reader, Solo: bigo.SoloSubscription{Status: func() bigo.SoloStatus { return bigo.SoloAway }}}
+	capture := &fixtureCapture{parts: []*bigo.CapturePart{first}}
+	waiting, back := make(chan struct{}), make(chan struct{})
+	cfg := state.Defaults()
+	cfg.RecordingPath = t.TempDir()
+	h, err := startCapture(ctx, cancel, ffmpeg, state.Streamer{ID: "test"}, cfg, capture, nil, captureOptions{reopen: func(ctx context.Context, _ bigo.SoloSubscription) (bigo.Capture, error) {
+		close(waiting)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-back:
+		}
+		file, err := os.Open(source)
+		if err != nil {
+			return nil, err
+		}
+		return &fixtureCapture{parts: []*bigo.CapturePart{{ReadCloser: file, Native: true}}}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Stop()
+	writer.CloseWithError(io.ErrUnexpectedEOF)
+	select {
+	case <-waiting:
+	case <-h.Done():
+		t.Fatal("closed instead of waiting")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	old := h.File()
+	close(back)
+	result := h.Result()
+	if result.Err != nil || result.Bytes == 0 || result.Path == old {
+		t.Fatal("replacement file failed", result.Err)
+	}
+	changes := h.DrainFileChanges()
+	if len(changes) != 2 || changes[0].Path != old || changes[0].Result == nil || changes[0].Result.Err == nil || changes[1].Path != result.Path {
+		t.Fatal("missing failure or new file history", changes)
+	}
+}

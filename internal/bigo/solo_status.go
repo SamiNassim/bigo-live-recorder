@@ -3,6 +3,7 @@ package bigo
 import (
 	"context"
 	"encoding/json"
+	"time"
 )
 
 // SoloStatus controls recovery only. No status closes a working media socket.
@@ -11,8 +12,9 @@ type SoloStatus uint8
 // SoloSubscription.Wait blocks only after media has stopped. Status never
 // blocks on a network event and can be checked while receiving media.
 type SoloSubscription struct {
-	Status func() SoloStatus
-	Wait   func(context.Context) SoloStatus
+	Status     func() SoloStatus
+	Wait       func(context.Context) SoloStatus
+	ReturnedAt func() time.Time
 }
 
 const (
@@ -20,6 +22,15 @@ const (
 	SoloAway
 	SoloEnded
 )
+
+func (s SoloSubscription) returnDelay() string {
+	if s.ReturnedAt != nil {
+		if at := s.ReturnedAt(); !at.IsZero() {
+			return "Time since host return: " + time.Since(at).Round(time.Millisecond).String()
+		}
+	}
+	return "No host return timestamp available."
+}
 
 // WatchSoloRoom delivers host notices on the same visitor connection as room
 // status. A gap can lose the return notice, so invalidate any outstanding away

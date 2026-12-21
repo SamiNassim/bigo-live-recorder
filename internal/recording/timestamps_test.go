@@ -34,8 +34,8 @@ func TestRecordingPreservesOnlyNativeNormalizedTimestamps(t *testing.T) {
 		if slices.Contains(args, "-copyts") != native || slices.Contains(args, "-start_at_zero") != native || slices.Contains(args, "mpegts") != native {
 			t.Fatal("wrong input policy", native, args)
 		}
-		if slices.Contains(args, "-bsf:v") == native {
-			t.Fatal("video timestamp repair should apply only to the web feed", args)
+		if !slices.Contains(args, "-bsf:v") || slices.Contains(args, nativeVideoTimestamps) != native {
+			t.Fatal("wrong video timestamp filter", args)
 		}
 	}
 }
@@ -191,5 +191,39 @@ func TestFFmpegPreservesNativeAudioVideoGap(t *testing.T) {
 	}
 	if count[0] != 20 || count[1] < 80 || gap[0] < 19 || gap[1] < 19 || math.Abs(end[0]-end[1]) > 0.1 {
 		t.Fatal("timestamp correction changed the recording timeline", count, gap, end)
+	}
+}
+
+func TestNativeMissingVideoTimestamps(t *testing.T) {
+	ffmpeg, err := FindFFmpeg("")
+	if err != nil {
+		t.Skip("FFmpeg is not installed")
+	}
+	for _, codec := range []string{"libx264", "libx265"} {
+		t.Run(codec, func(t *testing.T) {
+			src := fileFixture(t, ffmpeg, codec, "64x96")
+			input, err := os.Open(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			path := filepath.Join(t.TempDir(), "repaired.mkv")
+			args := recordingArgs(nativeClockReader{input}, path)
+			// Simulate missing presentation time, then a packet missing both
+			// timestamps after parsing. Exercise the actual Matroska stream copy.
+			i := slices.Index(args, "-bsf:v")
+			args[i+1] = "setts=pts='if(eq(N,2)+eq(N,4),NOPTS,PTS)':dts='if(eq(N,4),NOPTS,DTS)'," + args[i+1]
+			cmd := exec.CommandContext(t.Context(), ffmpeg, args...)
+			configureCommand(cmd)
+			cmd.Stdin = input
+			if out, err := cmd.CombinedOutput(); err != nil || bytes.Contains(out, []byte("Timestamps are unset")) {
+				t.Fatalf("timestamp repair: %v %s", err, out)
+			}
+			before, _ := decodedHashes(t, ffmpeg, src)
+			after, _ := decodedHashes(t, ffmpeg, path)
+			if len(after) != 6 || !slices.Equal(before, after) {
+				t.Fatalf("lost or changed frames: %d -> %d", len(before), len(after))
+			}
+		})
 	}
 }

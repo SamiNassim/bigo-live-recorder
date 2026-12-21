@@ -186,3 +186,78 @@ func TestSoloReturnKeepsOnePartAndSkipsAbsence(t *testing.T) {
 		}
 	}
 }
+
+func TestSoloWriterRecoveryWaitsForReturnAndUsesKnownRoom(t *testing.T) {
+	for _, outcome := range []string{"ended", "new room", "offline", "cancel", "timeout"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				source := Stream{Alive: 1, UID: 123, RoomID: "101"}
+				status := SoloAway
+				wake := make(chan struct{})
+				solo := SoloSubscription{
+					Status: func() SoloStatus { return status },
+					Wait: func(ctx context.Context) SoloStatus {
+						select {
+						case <-wake:
+							return status
+						case <-ctx.Done():
+							return SoloEnded
+						}
+					},
+				}
+				lookups := 0
+				recovery := StreamRecovery{
+					Refresh: func(context.Context) (Stream, error) { t.Error("unexpected playback check"); return Stream{}, nil },
+					Room: func(ctx context.Context, s Stream) (Stream, error) {
+						lookups++
+						if s.RoomID != source.RoomID || s.UID != source.UID {
+							t.Error("wrong native room")
+						}
+						if _, ok := ctx.Deadline(); !ok {
+							t.Error("missing lookup deadline")
+						}
+						switch outcome {
+						case "new room":
+							return Stream{Alive: 1, RoomID: "202", UID: 123}, nil
+						case "timeout":
+							return Stream{}, context.DeadlineExceeded
+						default:
+							return Stream{}, nil
+						}
+					},
+				}
+				done := make(chan error, 1)
+				go func() { _, err := recovery.ReopenSolo(ctx, source, solo, 0); done <- err }()
+				time.Sleep(8 * time.Minute)
+				synctest.Wait()
+				if lookups != 0 {
+					t.Fatal("polled while away")
+				}
+				want, attempts := ErrRoomEnded, 0
+				switch outcome {
+				case "cancel":
+					cancel()
+				case "ended":
+					status = SoloEnded
+					close(wake)
+				default:
+					status = SoloLive
+					attempts = 1
+					if outcome == "new room" {
+						want = ErrRoomModeChanged
+					}
+					if outcome == "timeout" {
+						want = context.DeadlineExceeded
+						attempts = nativeRecoveryAttempts
+					}
+					close(wake)
+				}
+				if err := <-done; !errors.Is(err, want) || lookups != attempts {
+					t.Fatal(err, lookups)
+				}
+			})
+		})
+	}
+}

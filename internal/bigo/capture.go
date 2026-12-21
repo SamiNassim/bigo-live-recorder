@@ -32,6 +32,7 @@ type CapturePart struct {
 	// RequestSplit finishes this part at a decodable boundary. It does not
 	// interrupt reception or affect any subsequent part.
 	RequestSplit func()
+	Solo         SoloSubscription
 }
 
 func (p *CapturePart) NativeTimestamps() bool { return p.Native }

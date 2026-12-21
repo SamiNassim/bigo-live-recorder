@@ -19,6 +19,7 @@ type soloWatch struct {
 	room       string
 	status     bigo.SoloStatus
 	returned   bool
+	returnedAt time.Time
 	identified bool
 	signal     bool // A new-live notification may precede the old room end.
 	gap        bool // A visitor disconnect may have hidden a return notice.
@@ -72,9 +73,15 @@ func (e *Engine) watchSolo(recordCtx context.Context, id string, source bigo.Str
 			return bigo.SoloLive
 		}
 		return w.status
-	}, Wait: func(ctx context.Context) bigo.SoloStatus {
-		return e.waitForHost(ctx, it, w)
-	}}
+	},
+		ReturnedAt: func() time.Time {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			return w.returnedAt
+		},
+		Wait: func(ctx context.Context) bigo.SoloStatus {
+			return e.waitForHost(ctx, it, w)
+		}}
 }
 
 // The recording handle stays attached, so the regular check queue cannot poll
@@ -154,6 +161,7 @@ func (e *Engine) soloEvent(id string, w *soloWatch, status bigo.SoloStatus, gap 
 	w.wake()
 	switch status {
 	case bigo.SoloAway:
+		w.returnedAt = time.Time{}
 		e.log.Write("INFO", id, "Host away. Keeping incoming media and watching for the host to return.")
 		return
 	case bigo.SoloEnded:
@@ -162,11 +170,15 @@ func (e *Engine) soloEvent(id string, w *soloWatch, status bigo.SoloStatus, gap 
 	case bigo.SoloLive:
 		it.lastSignal, it.lastAttributed = time.Time{}, time.Time{}
 		w.returned = true
+		w.returnedAt = time.Now()
 		e.log.Write("INFO", id, "Host returned to the solo room.")
 	}
 	// Never interrupt or check a working capture. completed consumes the latest
 	// state, including events that arrived while FFmpeg was finalizing.
 	if it.handle == nil && it.recordCancel == nil {
+		if status == bigo.SoloLive {
+			e.log.Write("INFO", id, "No open Origin capture at host return. Queuing a playback check.")
+		}
 		it.finishSolo()
 		e.wakeUp()
 	}
@@ -192,6 +204,10 @@ func (it *item) finishSolo() {
 			it.row.NextCheck = time.Time{}
 		}
 		return
+	}
+	if w.status == bigo.SoloLive && !w.returnedAt.IsZero() {
+		it.returnRoom = w.room
+		it.returnTime = w.returnedAt
 	}
 	it.stopSolo()
 	if w.status == bigo.SoloEnded {

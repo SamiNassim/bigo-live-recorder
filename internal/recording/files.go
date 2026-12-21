@@ -85,6 +85,7 @@ type fileWriter struct {
 type captureOptions struct {
 	timing       *timeline.Journal
 	reportTiming func(error)
+	reopen       func(context.Context, bigo.SoloSubscription) (bigo.Capture, error)
 }
 
 func startFile(ffmpeg string, s state.Streamer, cfg state.Config, part *bigo.CapturePart, settings ...captureOptions) (*fileWriter, error) {
@@ -231,7 +232,14 @@ func (f *fileWriter) finish(copyErr error, canceled bool) Result {
 
 func (h *Handle) record(ctx context.Context, capture bigo.Capture, current *fileWriter, ffmpeg string, s state.Streamer, cfg state.Config, report func(string, string), settings ...captureOptions) {
 	var finalizers sync.WaitGroup
-	defer func() { h.cancel(); capture.Close(); finalizers.Wait(); close(h.done) }()
+	defer func() {
+		h.cancel()
+		if capture != nil {
+			capture.Close()
+		}
+		finalizers.Wait()
+		close(h.done)
+	}()
 	// Finalizers run concurrently with the next writer. Bound process overlap
 	// if a muxer stalls repeatedly; reception continues into the capture buffer.
 	finishing := make(chan struct{}, 4)
@@ -242,8 +250,41 @@ func (h *Handle) record(ctx context.Context, capture bigo.Capture, current *file
 			copyErr = current.saved.Err
 		}
 		if copyErr != nil || ctx.Err() != nil || (current.exitErr != nil && *current.exitErr != nil) {
-			h.result = current.finish(copyErr, ctx.Err() != nil)
-			return
+			solo := current.part.Solo
+			away := solo.Status != nil && solo.Status() == bigo.SoloAway
+			failed := current.finish(copyErr, ctx.Err() != nil)
+			h.result = failed
+			if ctx.Err() != nil || failed.Err == nil || len(settings) == 0 || settings[0].reopen == nil ||
+				!current.part.Native || !away || localOutputFailure(current.stderr.String()) {
+				return
+			}
+			// A failed FFmpeg process cannot append to the old MKV. Keep this
+			// recording handle and its visitor alive while replacing just the media
+			// session and writer. Close the receiver before waiting to avoid buffering
+			// unconsumed frames or running two return handlers.
+			capture.Close()
+			capture = nil
+			fresh, err := settings[0].reopen(ctx, solo)
+			if err != nil {
+				h.result.Err = errors.Join(failed.Err, err)
+				return
+			}
+			capture = fresh
+			part, err := capture.Next(ctx)
+			if err != nil {
+				h.result.Err = errors.Join(failed.Err, err)
+				return
+			}
+			next, err := startFile(ffmpeg, s, cfg, part, settings...)
+			if err != nil {
+				part.Close()
+				h.result.Err = errors.Join(failed.Err, err)
+				return
+			}
+			h.fileFinished(current, failed)
+			current = next
+			h.fileStarted(current)
+			continue
 		}
 		part, nextErr := capture.Next(ctx)
 		if nextErr != nil {

@@ -78,6 +78,8 @@ type item struct {
 	identifiedSignal  bool
 	lastAttributed    time.Time
 	solo              *soloWatch
+	returnTime        time.Time
+	returnRoom        string
 	endedRoom         string
 	handle            activeRecording
 	recordCancel      context.CancelFunc
@@ -837,13 +839,32 @@ func (e *Engine) check(id string) {
 	target := it.row.Streamer
 	signalAtStart := it.signalVersion
 	watchAtStart := it.solo
+	returnRoom, returnTime := it.returnRoom, it.returnTime
+	it.returnRoom, it.returnTime = "", time.Time{}
 	e.mu.Unlock()
+	if returnRoom != "" {
+		e.log.Write("INFO", id, fmt.Sprintf("Starting queued playback check %s after host return.", time.Since(returnTime).Round(time.Millisecond)))
+	}
 	var stream bigo.Stream
 	var err error
 	if presenceOnly {
 		stream, err = e.client.Presence(e.ctx, id)
 	} else {
 		stream, err = e.playbackInfo(e.ctx, target, e.store.Config())
+	}
+	if returnRoom != "" {
+		outcome := "the same room"
+		switch {
+		case err != nil && !errors.Is(err, bigo.ErrURLWithheld):
+			outcome = "a lookup error"
+		case stream.Alive != 1:
+			outcome = "the host offline"
+		case stream.RoomID == "" || stream.RoomID == "0":
+			outcome = "no room identity"
+		case stream.RoomID != returnRoom:
+			outcome = "a different room"
+		}
+		e.log.Write("INFO", id, fmt.Sprintf("Playback check found %s (%s since host return).", outcome, time.Since(returnTime).Round(time.Millisecond)))
 	}
 	if !presenceOnly && stream.UID == 0 && needsUID && e.store.Config().NativeListening {
 		if presence, presenceErr := e.client.Presence(e.ctx, id); presenceErr == nil {
