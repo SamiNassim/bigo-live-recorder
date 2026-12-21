@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -56,7 +57,7 @@ func TestSoloRoomEndDrainsVideoAfterAudioStops(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	session := &nativeMediaSession{ctx: ctx, cleanup: func() {}, workers: &sync.WaitGroup{}, events: make(chan nativeMediaFrame), failed: make(chan error), audio: &nativeMediaConn{}, video: &nativeMediaConn{video: true}}
-	c := &nativeCapture{ctx: ctx, queue: newNativeFrameQueue(4096), done: make(chan struct{}), soloStatus: func() SoloStatus { return SoloEnded }}
+	c := &nativeCapture{ctx: ctx, queue: newNativeFrameQueue(4096), done: make(chan struct{}), solo: SoloSubscription{Status: func() SoloStatus { return SoloEnded }}}
 	c.recovery.Refresh = func(context.Context) (Stream, error) { t.Error("reopened ended room"); return Stream{}, nil }
 	defer c.queue.close()
 	go c.receive(Stream{}, session)
@@ -88,5 +89,100 @@ func TestSoloRoomEndDrainsVideoAfterAudioStops(t *testing.T) {
 	}
 	if _, err := c.queue.next(ctx); !errors.Is(err, io.EOF) {
 		t.Fatal(err)
+	}
+}
+
+func TestSoloHoldDoesNotExpireOrRefresh(t *testing.T) {
+	for _, outcome := range []string{"different room", "ended", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				session := &nativeMediaSession{ctx: ctx, cleanup: func() {}, workers: &sync.WaitGroup{}, events: make(chan nativeMediaFrame), failed: make(chan error, 1)}
+				session.waiting = []nativeMediaFrame{nativeCaptureVideo(1000, true, 5, 1), nativeCaptureAudio(1010), nativeCaptureVideo(1040, false, 5, 2)}
+				session.failed <- io.ErrUnexpectedEOF
+				c := &nativeCapture{ctx: ctx, cancel: cancel, session: session, queue: newNativeFrameQueue(4096), done: make(chan struct{})}
+				defer c.Close()
+				status := SoloAway
+				wake := make(chan struct{})
+				c.solo = SoloSubscription{Status: func() SoloStatus { return status }, Wait: func(ctx context.Context) SoloStatus {
+					select {
+					case <-ctx.Done():
+						return SoloEnded
+					case <-wake:
+						return status
+					}
+				}}
+				refreshes := 0
+				c.recovery.Refresh = func(context.Context) (Stream, error) { refreshes++; return Stream{Alive: 1, RoomID: "202"}, nil }
+				go c.receive(Stream{Alive: 1, RoomID: "101"}, session)
+				part, err := c.Next(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer part.Close()
+				finished := make(chan error, 1)
+				go func() { _, err := io.Copy(io.Discard, part); finished <- err }()
+				time.Sleep(12 * time.Minute)
+				synctest.Wait()
+				select {
+				case <-finished:
+					t.Fatal("recording file closed while away")
+				default:
+				}
+				if refreshes != 0 {
+					t.Fatal("checked playback while away")
+				}
+				switch outcome {
+				case "cancel":
+					cancel()
+				case "ended":
+					status = SoloEnded
+					close(wake)
+				case "different room":
+					status = SoloLive
+					close(wake)
+				}
+				<-c.done
+				if err := <-finished; err != nil && !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				if (outcome == "different room" && refreshes != 1) || (outcome != "different room" && refreshes != 0) {
+					t.Fatal("unexpected playback requests", refreshes)
+				}
+			})
+		})
+	}
+}
+
+func TestSoloReturnKeepsOnePartAndSkipsAbsence(t *testing.T) {
+	for _, stamp := range []uint32{20, 721000} {
+		c := nativeCaptureFixture(t, []nativeMediaFrame{
+			nativeCaptureVideo(1000, true, 5, 1), nativeCaptureAudio(1010),
+			nativeCaptureVideo(1040, false, 5, 2), nativeCaptureAudio(1050),
+			{reset: true, resume: true},
+			nativeCaptureVideo(stamp, true, 5, 3), nativeCaptureAudio(stamp + 10),
+			nativeCaptureVideo(stamp+40, false, 5, 4), nativeCaptureAudio(stamp + 50),
+		})
+		c.splitInterval = time.Minute
+		part, err := c.Next(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(part)
+		part.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		packets := nativeCapturePayloads(t, data)
+		if len(packets[256]) != 4 || len(packets[257]) != 4 {
+			t.Fatal("lost packets at host return")
+		}
+		if c.clock.lastPTS <= 90*50 || c.clock.lastPTS > 90*150 {
+			t.Fatal("unexpected duration in 90 kHz ticks", c.clock.lastPTS)
+		}
+		if _, err := c.Next(t.Context()); !errors.Is(err, io.EOF) {
+			t.Fatal("opened another file", err)
+		}
 	}
 }

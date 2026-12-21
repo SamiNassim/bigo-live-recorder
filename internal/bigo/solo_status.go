@@ -8,6 +8,13 @@ import (
 // SoloStatus controls recovery only. No status closes a working media socket.
 type SoloStatus uint8
 
+// SoloSubscription.Wait blocks only after media has stopped. Status never
+// blocks on a network event and can be checked while receiving media.
+type SoloSubscription struct {
+	Status func() SoloStatus
+	Wait   func(context.Context) SoloStatus
+}
+
 const (
 	SoloLive SoloStatus = iota
 	SoloAway

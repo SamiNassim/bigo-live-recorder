@@ -252,9 +252,11 @@ see when it was last verified. Pausing recording does not enable extra polling.
   followed by the display name. Existing files and folders are not renamed.
 - For solo Origin recordings, an anonymous visitor connection listens for host
   and room events. BIGO may count it as a viewer. If media stops while the host
-  is away, **Waiting for host** replaces repeated playback checks. A return
-  notice triggers a fresh recording. Repeated away notices keep the same wait
-  active. A room-end notice lets incoming media finish before closing the file.
+  is away, **Waiting for host** keeps the file open without polling or a
+  fixed timeout. Repeated away notices keep the same wait active. When the
+  host returns to the same broadcast, compatible media continues in the same
+  file, skipping the gap. Normal file splitting still applies. A room-end
+  notice lets incoming media finish before closing the file.
   A new live notification is queued even while the old file is finishing.
   If the event connection drops, normal recovery applies.
 - During a temporary playback interruption, the app reconnects and renews playback

@@ -205,7 +205,7 @@ func (a *application) streamMenu(m *ui.Menu, r monitor.Row) {
 	if m.Item(a.tr(priority)).Disabled(a.preview).Chosen() {
 		a.work(func() error { return a.engine.Edit(s.ID, func(v *state.Streamer) { v.LowPriority = !v.LowPriority }) })
 	}
-	if r.Status == "Recording" {
+	if r.Status == "Recording" || r.Status == "Waiting for host" && r.Path != "" {
 		m.Separator()
 		if m.Item(a.tr("Show recording in folder")).Chosen() {
 			a.reveal(r.Path)

@@ -40,6 +40,7 @@ type nativeTSMux struct {
 	codec                        byte
 	continuity                   map[uint16]byte
 	started                      bool
+	resume                       bool
 	lastTables, lastVideoDTS     int64
 	startPTS                     int64
 	offset                       int64
@@ -93,6 +94,12 @@ func (m *nativeTSMux) writeFrame(f nativeMediaFrame) error {
 				m.clock.started = true
 				m.clock.base = f.pts
 				m.clock.codec = codec
+			} else if m.resume {
+				// Start a new timestamp epoch on the first decodable keyframe.
+				// Keep both presentation and decode times ahead of the old session.
+				m.clock.base = f.pts
+				lead := max(0, int64(int32(f.pts-f.dts))*90)
+				m.clock.offset = max(m.clock.lastPTS, m.clock.lastDTS+lead) + 90
 			} else {
 				next := int64(int32(f.pts-m.clock.base))*90 + m.clock.offset
 				if next <= m.clock.lastPTS {

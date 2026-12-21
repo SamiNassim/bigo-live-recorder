@@ -196,3 +196,57 @@ func TestSoloIdentifiedRestartWithDelayedDirectoryAndMissingEnd(t *testing.T) {
 	e.wakeUp()
 	waitFor(t, func() bool { return e.Snapshot().Rows[0].Path == "/test/102.mkv" })
 }
+
+func TestSoloOpenFileWait(t *testing.T) {
+	for _, outcome := range []string{"return", "end", "new live", "disconnect", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			e, f, h, w := startSoloFixture(t, true)
+			e.mu.Lock()
+			it := e.items["test"]
+			e.mu.Unlock()
+			ctx, cancel := context.WithCancel(e.ctx)
+			defer cancel()
+			result := make(chan bigo.SoloStatus, 1)
+			go func() { result <- e.waitForHost(ctx, it, w) }()
+			waitFor(t, func() bool { return e.Snapshot().Rows[0].Status == "Waiting for host" })
+			e.soloEvent("test", w, bigo.SoloAway, nil)
+			if s := e.Snapshot(); s.Recording != 1 || s.Rows[0].Path != h.File() || e.next() != "" || f.calls.Load() != 1 {
+				t.Fatal("lost active file or checked playback while waiting")
+			}
+			want := bigo.SoloLive
+			switch outcome {
+			case "return":
+				e.soloEvent("test", w, bigo.SoloLive, nil)
+			case "end":
+				e.soloEvent("test", w, bigo.SoloEnded, nil)
+				want = bigo.SoloEnded
+			case "new live":
+				f.events <- bigolistener.Notification{}
+				waitFor(t, func() bool { return f.calls.Load() == 2 })
+				f.nextRoom.Store(true)
+				f.events <- bigolistener.Notification{Attributed: true}
+				want = bigo.SoloEnded
+			case "disconnect":
+				e.soloEvent("test", w, bigo.SoloLive, errors.New("connection lost"))
+			case "cancel":
+				cancel()
+				want = bigo.SoloEnded
+			}
+			select {
+			case got := <-result:
+				if got != want {
+					t.Fatalf("got %v, want %v", got, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("capture did not wake")
+			}
+			if outcome == "new live" {
+				h.Stop()
+				e.wakeUp()
+				waitFor(t, func() bool { return e.Snapshot().Rows[0].Path == "/test/102.mkv" })
+			} else if outcome == "return" && (e.Snapshot().Rows[0].Path != h.File() || f.calls.Load() != 1) {
+				t.Fatal("host return restarted monitor")
+			}
+		})
+	}
+}

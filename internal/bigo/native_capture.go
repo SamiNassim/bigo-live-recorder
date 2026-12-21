@@ -25,7 +25,7 @@ type nativeCapture struct {
 	mu                sync.Mutex
 	nextMu            sync.Mutex
 	session           *nativeMediaSession
-	soloStatus        func() SoloStatus
+	solo              SoloSubscription
 	reconnectErr      error
 	partDone          <-chan struct{}
 	deferred          []*nativeFrameQueue
@@ -60,7 +60,7 @@ func newNativeCaptureWithFallback(parent context.Context, source Stream, recover
 	}
 	c := &nativeCapture{ctx: ctx, cancel: cancel, queue: newNativeFrameQueue(8 << 20), done: make(chan struct{}), recovery: recovery, session: session, openFallback: openFallback}
 	if recovery.WatchSolo != nil && !source.RoomKind.MultiGuest() {
-		c.soloStatus = recovery.WatchSolo(parent, source)
+		c.solo = recovery.WatchSolo(parent, source)
 	}
 	recovery.Log("INFO", "Native video and audio connected (Origin requested)", session.setup, nil)
 	go c.receive(source, session)
@@ -100,8 +100,8 @@ func (c *nativeCapture) Close() error {
 }
 
 func (c *nativeCapture) soloState() SoloStatus {
-	if c.soloStatus != nil {
-		return c.soloStatus()
+	if c.solo.Status != nil {
+		return c.solo.Status()
 	}
 	return SoloLive
 }
@@ -167,42 +167,57 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 		}
 		c.reconnectErr = nil
 		c.mu.Unlock()
-		if c.soloState() != SoloLive {
-			c.queue.finish(nil)
-			return
-		}
-		if c.recovery.Refresh == nil {
-			c.queue.finish(err)
-			return
-		}
-		c.recovery.Log("WARN", "Origin stream interrupted. Reconnecting…", "Reopening both Origin media sockets while keeping the recording open.", err)
-		recovered := false
-		for attempt := 0; attempt < nativeRecoveryAttempts; attempt++ {
-			if c.ctx.Err() != nil {
-				break
+		recovered, resumed := false, false
+		for attempt := 0; c.ctx.Err() == nil; {
+			status := c.soloState()
+			if status == SoloAway && c.solo.Wait != nil {
+				c.recovery.Log("INFO", "Host away. Keeping the recording open until the host returns.", "", nil)
+				status = c.solo.Wait(c.ctx)
+				resumed = true
+				attempt = 0
 			}
-			if attempt > 0 {
-				message := fmt.Sprintf("Origin reconnect failed. Retrying in %s (attempt %d of %d).", nativeRecoveryDelay, attempt+1, nativeRecoveryAttempts)
-				c.recovery.Log("WARN", message, "", err)
-			}
-			if attempt > 0 && waitHLS(c.ctx, nativeRecoveryDelay) != nil {
-				break
-			}
-			if c.soloState() != SoloLive {
-				c.queue.finish(nil)
+			if status != SoloLive || c.ctx.Err() != nil {
+				c.queue.finish(c.ctx.Err())
 				return
 			}
-			reconnect.beginAttempt(attempt + 1)
+			if c.recovery.Refresh == nil {
+				c.queue.finish(err)
+				return
+			}
+			if attempt >= nativeRecoveryAttempts {
+				break
+			}
+			if attempt == 0 {
+				if resumed {
+					c.recovery.Log("INFO", "Reconnecting Origin with the recording open.", "", nil)
+				} else {
+					c.recovery.Log("WARN", "Origin stream interrupted. Reconnecting…", "Reopening both Origin media sockets while keeping the recording open.", err)
+				}
+			} else {
+				message := fmt.Sprintf("Origin reconnect failed. Retrying in %s (attempt %d of %d).", nativeRecoveryDelay, attempt+1, nativeRecoveryAttempts)
+				c.recovery.Log("WARN", message, "", err)
+				if waitHLS(c.ctx, nativeRecoveryDelay) != nil {
+					break
+				}
+			}
+			if c.soloState() != SoloLive {
+				continue
+			}
+			attempt++
+			reconnect.beginAttempt(attempt)
 			ctx, cancel := context.WithTimeout(c.ctx, 25*time.Second)
 			fresh, refreshErr := c.refreshOrigin(ctx, source)
 			reconnect.refresh = time.Since(reconnect.attemptStarted)
 			cancel()
 			if c.soloState() != SoloLive {
-				c.queue.finish(nil)
-				return
+				continue
 			}
 			if refreshErr != nil {
 				err = reconnect.failure("source refresh", refreshErr)
+				continue
+			}
+			if resumed && fresh.Alive == 1 && (fresh.RoomID == "" || fresh.RoomID == "0") {
+				err = reconnect.failure("source refresh", errors.New("could not confirm the returning broadcast"))
 				continue
 			}
 			if fresh.RoomKind == RoomAudioMultiGuest || fresh.RoomKind == RoomHybridMultiGuest {
@@ -251,7 +266,7 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 			c.mu.Lock()
 			c.session = session
 			c.mu.Unlock()
-			if err = c.queue.push(nativeMediaFrame{reset: true}); err != nil {
+			if err = c.queue.push(nativeMediaFrame{reset: true, resume: resumed}); err != nil {
 				c.queue.finish(err)
 				return
 			}
@@ -497,7 +512,7 @@ func (c *nativeCapture) writePart(writer *io.PipeWriter, done chan struct{}, cod
 			if !c.guest {
 				c.videoHeaders = nativeVideoHeaders{}
 			}
-			mux = nativeTSMux{out: writer, clock: c.clock, noAudio: noAudio, opus: config[0] == 7, ordered: !c.guest, timing: c.timing}
+			mux = nativeTSMux{out: writer, clock: c.clock, resume: f.resume, noAudio: noAudio, opus: config[0] == 7, ordered: !c.guest, timing: c.timing}
 			draining = false
 			continue
 		}

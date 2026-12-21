@@ -180,7 +180,7 @@ func (e *Engine) startRecording(ctx context.Context, streamer state.Streamer, so
 	}
 	if e.wantsNative(streamer, cfg) {
 		if events, ok := e.client.(soloRoomClient); ok && !stream.RoomKind.MultiGuest() {
-			recovery.WatchSolo = func(mediaCtx context.Context, current bigo.Stream) func() bigo.SoloStatus {
+			recovery.WatchSolo = func(mediaCtx context.Context, current bigo.Stream) bigo.SoloSubscription {
 				return e.watchSolo(mediaCtx, streamer.ID, current, events)
 			}
 		}
@@ -515,7 +515,7 @@ func (e *Engine) snapshot(previous *Snapshot) (Snapshot, bool) {
 				s.InitialChecks.Completed++
 			}
 		}
-		if it.handle != nil && it.row.Status == "Recording" {
+		if it.handle != nil && (it.row.Status == "Recording" || it.row.Status == "Waiting for host") {
 			s.Recording++
 		}
 		if !it.row.Streamer.Paused && it.handle == nil {
@@ -795,6 +795,8 @@ func (e *Engine) listen(ctx context.Context, id string, ch <-chan bigolistener.N
 				it.identifiedSignal = n.Attributed
 				if it.solo != nil {
 					it.solo.signal = true
+					it.solo.verify = true
+					it.solo.wake()
 					it.solo.identified = it.solo.identified || it.identifiedSignal
 				}
 				if n.Attributed {
@@ -1065,6 +1067,8 @@ func (e *Engine) check(id string) {
 	it.endedRoom = ""
 	if it.solo != nil && it.signalVersion != signalAtStart {
 		it.solo.signal = true
+		it.solo.verify = true
+		it.solo.wake()
 		it.solo.identified = it.solo.identified || it.identifiedSignal
 	} else {
 		it.pending = false

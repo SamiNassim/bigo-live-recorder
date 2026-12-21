@@ -23,25 +23,35 @@ type soloWatch struct {
 	signal     bool // A new-live notification may precede the old room end.
 	gap        bool // A visitor disconnect may have hidden a return notice.
 	cancel     context.CancelFunc
+	changed    chan struct{}
+	verify     bool // One new-live signal to resolve if media is suspended.
+}
+
+func (w *soloWatch) wake() {
+	select {
+	case w.changed <- struct{}{}:
+	default:
+	}
 }
 
 func (it *item) stopSolo() {
 	if it.solo != nil {
 		it.solo.cancel()
+		it.solo.wake()
 		it.solo = nil
 	}
 }
 
-func (e *Engine) watchSolo(recordCtx context.Context, id string, source bigo.Stream, client soloRoomClient) func() bigo.SoloStatus {
+func (e *Engine) watchSolo(recordCtx context.Context, id string, source bigo.Stream, client soloRoomClient) bigo.SoloSubscription {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	it := e.items[id]
 	if it == nil || recordCtx.Err() != nil || e.ctx.Err() != nil || source.RoomID == "" || source.RoomID == "0" || source.RoomKind.MultiGuest() || it.row.Streamer.Paused || it.row.Streamer.RecordingPaused {
-		return nil
+		return bigo.SoloSubscription{}
 	}
 	it.stopSolo()
 	ctx, cancel := context.WithCancel(network.WithRoute(e.ctx, network.FromContext(recordCtx)))
-	w := &soloWatch{room: source.RoomID, cancel: cancel}
+	w := &soloWatch{room: source.RoomID, cancel: cancel, changed: make(chan struct{}, 1)}
 	it.solo = w
 	e.wg.Go(func() {
 		err := client.WatchSoloRoom(ctx, source, func(status bigo.SoloStatus) {
@@ -55,14 +65,62 @@ func (e *Engine) watchSolo(recordCtx context.Context, id string, source bigo.Str
 			e.soloEvent(id, w, bigo.SoloLive, err)
 		}
 	})
-	return func() bigo.SoloStatus {
+	return bigo.SoloSubscription{Status: func() bigo.SoloStatus {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		if it.solo != w {
+		if it.solo != w || w.gap {
 			return bigo.SoloLive
 		}
 		return w.status
+	}, Wait: func(ctx context.Context) bigo.SoloStatus {
+		return e.waitForHost(ctx, it, w)
+	}}
+}
+
+// The recording handle stays attached, so the regular check queue cannot poll
+// this streamer. Only a new-live notification warrants resolving another room.
+func (e *Engine) waitForHost(ctx context.Context, it *item, w *soloWatch) bigo.SoloStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if it.row.Status == "Recording" {
+		it.row.Status = "Waiting for host"
+		defer func() {
+			if it.handle != nil && it.row.Status == "Waiting for host" {
+				it.row.Status = "Recording"
+			}
+		}()
 	}
+	for it.solo == w && ctx.Err() == nil {
+		if w.gap {
+			return bigo.SoloLive
+		}
+		if w.status != bigo.SoloAway {
+			return w.status
+		}
+		if w.verify {
+			w.verify = false
+			target := it.row.Streamer
+			e.mu.Unlock()
+			stream, err := e.playbackInfo(ctx, target, e.store.Config())
+			e.mu.Lock()
+			if it.solo == w && ctx.Err() == nil && (err == nil || errors.Is(err, bigo.ErrURLWithheld)) &&
+				stream.Alive == 1 && stream.RoomID != "" && stream.RoomID != "0" && stream.RoomID != w.room {
+				// Leave the notification queued for the normal start path after EOF.
+				return bigo.SoloEnded
+			}
+			continue
+		}
+		e.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-w.changed:
+		}
+		e.mu.Lock()
+	}
+	if ctx.Err() != nil {
+		return bigo.SoloEnded
+	}
+	return bigo.SoloLive
 }
 
 func (e *Engine) soloEvent(id string, w *soloWatch, status bigo.SoloStatus, gap error) {
@@ -81,6 +139,7 @@ func (e *Engine) soloEvent(id string, w *soloWatch, status bigo.SoloStatus, gap 
 			return
 		}
 		w.gap = true
+		w.wake()
 		if it.handle == nil && it.recordCancel == nil {
 			it.finishSolo()
 			e.wakeUp()
@@ -92,6 +151,7 @@ func (e *Engine) soloEvent(id string, w *soloWatch, status bigo.SoloStatus, gap 
 		return
 	}
 	w.status = status
+	w.wake()
 	switch status {
 	case bigo.SoloAway:
 		e.log.Write("INFO", id, "Host away. Keeping incoming media and watching for the host to return.")

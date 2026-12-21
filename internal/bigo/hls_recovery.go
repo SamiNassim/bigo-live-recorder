@@ -32,7 +32,7 @@ type StreamRecovery struct {
 	// end from media silence or periodically request the broadcaster's status.
 	RoomEnd func(context.Context, Stream) error
 	// WatchSolo starts once Origin media is ready, including a switch from web playback.
-	WatchSolo func(context.Context, Stream) func() SoloStatus
+	WatchSolo func(context.Context, Stream) SoloSubscription
 	stopHLS   func() bool
 }
 
