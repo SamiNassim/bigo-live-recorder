@@ -318,7 +318,7 @@ func (a *application) pollingQueue(c *ui.Context) {
 			normal, cold := monitor.EffectiveIntervals(cfg, max(eligible, 0))
 			ui.Text(c, a.tr("Queue calculator · %d eligible streamers\nEstimated cadence: normal %s  /  low priority %s\nQueue floor: %s. Network latency can increase these estimates.", eligible, a.duration(normal), a.duration(cold), a.duration(time.Duration(max(eligible, 0)*cfg.RequestDelaySeconds)*time.Second))).Padding(14).FillWidth().Radius(6).Background(c.Theme().Accent.Alpha(0.08)).FontSize(12)
 			if inactive {
-				ui.Text(c, a.tr("Native-only mode: these intervals are inactive except for initial and event-triggered checks.")).FontSize(11).TextColor(c.Theme().TextMuted)
+				ui.Text(c, a.tr("Native-only mode checks inactive accounts once an hour until BIGO returns their numeric ID (UID).")).FontSize(11).TextColor(c.Theme().TextMuted)
 			}
 			a.toggle(c, a.tr("Promote low-priority streamers when live"), a.tr("Move a low-priority account to the normal queue after recording starts."), &a.cfg.AutoPromote)
 		})
@@ -350,7 +350,7 @@ func (a *application) settings(c *ui.Context) {
 		a.accountSettingsRequested = false
 		drawScrollFades(p, r, &a.settingsScroll, t.Background)
 	}).Children(func() {
-		a.section(c, a.tr("Monitoring"), a.tr("Native notifications are the default. Regular polling runs only when you explicitly select it below."), func() {
+		a.section(c, a.tr("Monitoring"), a.tr("Native notifications are the default. Enable polling backup to check all monitored streamers periodically."), func() {
 			a.toggle(c, a.tr("Native live notifications"), a.tr("One shared BIGO connection, authenticated with your web cookie. Automatically follows monitored accounts and enables their live notices."), &a.cfg.NativeListening)
 			if a.cfg.NativeListening {
 				a.toggle(c, a.tr("Enable polling backup"), a.tr("Also check the queue at the configured cadence. Disabling this prevents automatic polling if the listener disconnects."), &a.cfg.PollingBackup)

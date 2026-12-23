@@ -81,6 +81,7 @@ type item struct {
 	row               Row
 	initial           bool
 	pending           bool
+	retryInactiveUID  bool
 	retryUntil        time.Time
 	lastSignal        time.Time
 	signalVersion     uint64
@@ -705,7 +706,7 @@ func (e *Engine) reconcile() {
 			it.row.Status = "Setup needed"
 			it.row.NextCheck = time.Time{}
 		}
-		if cfg.NativeListening && !cfg.PollingBackup && it.initial && !it.pending && it.handle == nil {
+		if !it.eligible(cfg) && it.handle == nil {
 			it.row.NextCheck = time.Time{}
 		}
 	}
@@ -775,7 +776,7 @@ func (e *Engine) next() string {
 		if it.solo != nil && it.solo.status == bigo.SoloAway && !it.pending && !it.solo.gap {
 			continue
 		}
-		if !eligible(cfg, it.initial, it.pending) {
+		if !it.eligible(cfg) {
 			continue
 		}
 		if it.row.NextCheck.IsZero() {
@@ -792,8 +793,9 @@ func (e *Engine) next() string {
 	return id
 }
 
-func eligible(c state.Config, initial, pending bool) bool {
-	return !initial || pending || !c.NativeListening || c.PollingBackup
+func (it *item) eligible(c state.Config) bool {
+	return !it.initial || it.pending || !c.NativeListening || c.PollingBackup ||
+		it.retryInactiveUID && it.row.Streamer.UID == 0
 }
 
 func (e *Engine) listen(ctx context.Context, id string, ch <-chan bigolistener.Notification) {
@@ -957,7 +959,15 @@ func (e *Engine) check(id string) {
 	if cfg.NativeListening {
 		e.subscribeLocked(it)
 	}
-	if errors.Is(err, bigo.ErrAccountInactive) && stream.Alive != 1 {
+	inactive := errors.Is(err, bigo.ErrAccountInactive) && stream.Alive != 1
+	// A 407 without a UID leaves no native subscription to wake us. Keep the
+	// hourly lookup through temporary failures, ending it as soon as we have a UID.
+	it.retryInactiveUID = cfg.NativeListening && !cfg.PollingBackup &&
+		it.row.Streamer.UID == 0 && (inactive || it.retryInactiveUID)
+	if it.retryInactiveUID {
+		it.row.NextCheck = it.row.LastCheck.Add(inactiveCheckInterval)
+	}
+	if inactive {
 		it.markInactive(cfg, signalAtStart)
 		if !wasInactive {
 			e.log.Write("INFO", id, "Account inactive (BIGO presence code 407).")
@@ -1190,7 +1200,7 @@ func (it *item) markInactive(cfg state.Config, signalAtStart uint64) {
 	}
 	it.pending = false
 	it.retryUntil = time.Time{}
-	if cfg.NativeListening && !cfg.PollingBackup {
+	if !it.eligible(cfg) {
 		it.row.NextCheck = time.Time{}
 	} else {
 		it.row.NextCheck = maxTime(it.row.NextCheck, it.row.LastCheck.Add(inactiveCheckInterval))

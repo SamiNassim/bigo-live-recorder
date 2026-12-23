@@ -8,19 +8,21 @@ import (
 
 func TestExplicitPollingPermission(t *testing.T) {
 	c := state.Defaults()
-	if eligible(c, true, false) {
+	checked := &item{initial: true}
+	if checked.eligible(c) {
 		t.Fatal("implicit polling in native-only mode")
 	}
-	if !eligible(c, false, false) || !eligible(c, true, true) {
+	bootstrap, signal := &item{}, &item{initial: true, pending: true}
+	if !bootstrap.eligible(c) || !signal.eligible(c) {
 		t.Fatal("bootstrap or signal not checked")
 	}
 	c.PollingBackup = true
-	if !eligible(c, true, false) {
+	if !checked.eligible(c) {
 		t.Fatal("explicit backup not checked")
 	}
 	c.PollingBackup = false
 	c.NativeListening = false
-	if !eligible(c, true, false) {
+	if !checked.eligible(c) {
 		t.Fatal("polling-only mode not checked")
 	}
 }

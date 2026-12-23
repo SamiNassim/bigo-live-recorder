@@ -211,11 +211,16 @@ recordings are not polled; their audio and video continue downloading normally.
 
 **Account inactive** in **Streamers** means BIGO returned presence code 407.
 The profile may reappear when the streamer signs in again. The app checks these
-accounts at every startup along with other monitored streamers. With polling
-enabled, it waits at least an hour between routine checks and keeps any longer
-low-priority interval. A live notification for that streamer can trigger an
-earlier check. Native-only mode keeps listening when the streamer's numeric ID
-is known. To check again manually, pause and resume monitoring.
+accounts at every startup along with other monitored streamers.
+
+- **Native-only mode** checks an inactive account once an hour if the app
+  doesn't have the streamer's numeric ID (UID). As soon as BIGO returns the
+  UID, the app stops hourly checks and listens for native notifications.
+- **With polling enabled**, the app waits at least an hour between routine
+  checks and keeps any longer low-priority interval. A live notification for
+  that streamer can trigger an earlier check.
+
+To check again manually, pause and resume monitoring.
 
 ## Pause and resume
 

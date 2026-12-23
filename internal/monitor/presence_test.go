@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bigo-live-recorder/internal/bigo"
@@ -112,6 +113,63 @@ func TestInactivePresenceClearsLiveStateAndShortRetries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInactiveNativeAccountRetriesHourlyUntilUIDResolves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, log := fixture(t, true, false)
+		cfg := store.Config()
+		cfg.Cookie, cfg.ColdSeconds = "synthetic-cookie", 7200
+		if err := store.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Update(func(d *state.Data) error {
+			d.Streamers[0].LowPriority = true
+			d.Streamers[0].RecordingPaused = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var result bigo.Stream
+		lookupErr := bigo.ErrAccountInactive
+		client := &presenceSourceClient{presence: func(context.Context, string) (bigo.Stream, error) {
+			return result, lookupErr
+		}}
+		e := &Engine{ctx: t.Context(), store: store, log: log, client: client, items: make(map[string]*item)}
+		e.hub = bigolistener.NewHub(e.ctx, e.messagingSession, nil, nil, nil)
+		defer e.hub.Close()
+		e.reconcile()
+		it := e.items["test"]
+		for _, err := range []error{bigo.ErrAccountInactive, context.DeadlineExceeded, bigo.ErrAccountInactive} {
+			lookupErr = err
+			if e.next() != "test" {
+				t.Fatal("missing initial or hourly check")
+			}
+			e.check("test")
+			e.reconcile()
+			if it.row.NextCheck.Sub(it.row.LastCheck) != time.Hour || it.subUID != 0 {
+				t.Fatal("wrong schedule or premature subscription", it.row)
+			}
+			time.Sleep(time.Hour - time.Second)
+			if e.next() != "" {
+				t.Fatal("UID lookup was scheduled too early")
+			}
+			time.Sleep(time.Second)
+		}
+		result, lookupErr = webOfflineFixture(), nil
+		if e.next() != "test" {
+			t.Fatal("UID retry stopped before reactivation")
+		}
+		e.check("test")
+		e.reconcile()
+		if store.Data().Streamers[0].UID != 123 || it.subUID != 123 || it.unsubscribe == nil || !it.row.NextCheck.IsZero() {
+			t.Fatal("UID was not saved and handed off to native listening", it.row)
+		}
+		time.Sleep(3 * time.Hour)
+		if e.next() != "" {
+			t.Fatal("hourly checks continued after subscribing")
+		}
+	})
 }
 
 func TestInactiveNativeAccountWakesOnIdentifiedNotification(t *testing.T) {

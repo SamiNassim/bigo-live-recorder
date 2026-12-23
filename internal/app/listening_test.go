@@ -88,7 +88,13 @@ func TestInactiveAccountStatusAndFilter(t *testing.T) {
 			if a.status != "Account inactive" || len(a.streamerRows()) != 1 || !tt.HasText("hidden") || tt.HasText("Listening") {
 				t.Fatal("inactive filter or unresolved subscription is incorrect", tt.Texts())
 			}
+			a.snapshot.Rows[0].NextCheck = tt.Now().Add(time.Hour)
+			tt.Frame()
+			if !tt.HasText("In 1h 00m") || tt.HasText("Listening") {
+				t.Fatal("inactive account did not show its hourly UID check", tt.Texts())
+			}
 			a.snapshot.Rows[0].Streamer.UID = 123
+			a.snapshot.Rows[0].NextCheck = time.Time{}
 			tt.Frame()
 			if !tt.HasText("Listening") {
 				t.Fatal("inactive account with a saved UID lost its listener")

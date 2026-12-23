@@ -36,7 +36,7 @@ func recordingDetails(result recording.Result) string {
 }
 
 func retryMessage(cfg state.Config, it *item) string {
-	if !eligible(cfg, it.initial, it.pending) {
+	if !it.eligible(cfg) {
 		return "Waiting for the next live notification or a manual retry."
 	}
 	return fmt.Sprintf("Next check queued in %s; the request queue may add a delay.", max(time.Second, time.Until(it.row.NextCheck).Round(time.Second)))

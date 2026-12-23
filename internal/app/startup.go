@@ -33,7 +33,11 @@ func (a *application) streamerStartup(c *ui.Context) {
 	}
 	// Readiness ends this launch's progress permanently. Added or resumed
 	// monitors and later listener reconnects use their existing indicators.
-	if expectedSubscriptions == 0 || !a.startupReadyUntil.IsZero() && !c.Now().Before(a.startupReadyUntil) {
+	if expectedSubscriptions == 0 {
+		// An hourly UID lookup must not restart the launch banner.
+		a.startupReadyUntil = c.Now()
+	}
+	if !a.startupReadyUntil.IsZero() && !c.Now().Before(a.startupReadyUntil) {
 		a.startupProgressShown = false
 		return
 	}

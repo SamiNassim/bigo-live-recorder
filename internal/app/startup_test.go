@@ -251,4 +251,9 @@ func TestInactiveProfileWithoutUIDDoesNotBlockStartup(t *testing.T) {
 	if _, ok := tt.Find("Monitoring startup"); ok {
 		t.Fatal("startup waited for a subscription without a UID")
 	}
+	a.snapshot.Rows[0].Status = "Checking"
+	tt.Frame()
+	if _, ok := tt.Find("Monitoring startup"); ok {
+		t.Fatal("hourly UID lookup restarted startup progress")
+	}
 }
