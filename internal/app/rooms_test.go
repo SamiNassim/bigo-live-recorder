@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"bigo-live-recorder/internal/bigo"
+	"bigo-live-recorder/internal/bigolistener"
 	"bigo-live-recorder/internal/monitor"
 	"bigo-live-recorder/internal/state"
 	"github.com/egoist/mygo/ui"
@@ -12,8 +13,8 @@ import (
 
 func TestAudioMultiGuestRoomIsVisibleAsLive(t *testing.T) {
 	a := accountFixture(t)
-	a.snapshot.Listener.Connected = true
-	a.snapshot.Rows = []monitor.Row{{Streamer: state.Streamer{ID: "demo-room"}, Status: "Live", Live: true, RoomKind: bigo.RoomAudioMultiGuest}}
+	a.snapshot.Listener = bigolistener.ConnectedStatus(map[uint32]bool{123: true}, 1)
+	a.snapshot.Rows = []monitor.Row{{Streamer: state.Streamer{ID: "demo-room", UID: 123}, Status: "Live", Live: true, RoomKind: bigo.RoomAudioMultiGuest}}
 	tt := ui.NewTester(a.view, 1050, 650)
 	for _, text := range []string{"Multi-guest room", "●  Live", "Listening"} {
 		if !tt.HasText(text) {

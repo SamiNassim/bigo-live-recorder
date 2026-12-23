@@ -15,6 +15,7 @@ import (
 
 type fakeHubClient struct {
 	rejectFollow map[uint32]error
+	rejectNotice map[uint32]error
 	followCalls  []uint32
 	noticeCalls  []uint32
 	waitErr      error
@@ -53,7 +54,7 @@ func (c *fakeHubClient) addFollow(_ context.Context, uid uint32) error {
 
 func (c *fakeHubClient) enableLiveNotice(_ context.Context, uid uint32) error {
 	c.noticeCalls = append(c.noticeCalls, uid)
-	return nil
+	return c.rejectNotice[uid]
 }
 
 func (c *fakeHubClient) waitLiveEvent(context.Context) (liveEvent, error) {
@@ -174,27 +175,44 @@ func TestHubConnectedStatusReportsSubscriptionReadiness(t *testing.T) {
 	t.Parallel()
 	hub := &Hub{ctx: context.Background(), watchers: make(map[uint64]*watcher)}
 
-	hub.setConnectedStatus(2, 2)
+	snapshot := hubSnapshot{targets: []target{{uid: 111}, {uid: 222}}}
+	subscribed := map[uint32]bool{111: true, 222: true}
+	hub.setConnectedStatus(snapshot, subscribed)
 	status := hub.Status()
-	if status.State != "connected" || !status.Connected || status.ReadyTargets != 2 || status.TotalTargets != 2 {
+	if status.State != "connected" || !status.Confirmed(111) || !status.Confirmed(222) || status.ReadyTargets != 2 || status.TotalTargets != 2 {
 		t.Fatalf("status=%+v, want fully connected", status)
 	}
 
-	hub.setConnectedStatus(1, 2)
+	delete(subscribed, 111)
+	hub.setConnectedStatus(snapshot, subscribed)
+	if !status.Confirmed(111) {
+		t.Fatal("the worker mutated an earlier listener snapshot")
+	}
 	status = hub.Status()
-	if status.State != "partial" || !status.Connected || status.ReadyTargets != 1 || status.TotalTargets != 2 {
+	if status.State != "partial" || status.Confirmed(111) || !status.Confirmed(222) || status.ReadyTargets != 1 || status.TotalTargets != 2 {
 		t.Fatalf("status=%+v, want partially connected", status)
 	}
 
-	hub.setConnectedStatus(0, 2)
+	hub.setConnectedStatus(snapshot, subscribed)
+	if hub.Status() != status {
+		t.Fatal("unchanged subscriptions invalidated the snapshot")
+	}
+	delete(subscribed, 222)
+	subscribed[111] = true
+	hub.setConnectedStatus(snapshot, subscribed)
+	if updated := hub.Status(); updated == status || !updated.Confirmed(111) || updated.Confirmed(222) {
+		t.Fatal("a different confirmed UID with the same count went unnoticed")
+	}
+	hub.setConnectedStatus(snapshot, nil)
 	status = hub.Status()
 	if status.State != "unavailable" || !status.Connected || status.ReadyTargets != 0 || status.TotalTargets != 2 {
 		t.Fatalf("status=%+v, want connected with unavailable subscriptions", status)
 	}
 
+	hub.setConnectedStatus(snapshot, subscribed)
 	hub.reportConnectionError(errors.New("test disconnect"))
 	status = hub.Status()
-	if status.State != "retrying" || status.Connected {
+	if status.State != "retrying" || status.Connected || status.Confirmed(111) {
 		t.Fatalf("status=%+v, want disconnected and retrying", status)
 	}
 }
@@ -409,6 +427,47 @@ func TestHubIsolatesRejectedTargetAndRetainsConfirmedSetup(t *testing.T) {
 	}
 	if _, exists := rejected[111]; exists {
 		t.Fatal("successful native retry did not clear target rejection")
+	}
+}
+
+func TestSubscriptionRequiresBothAcknowledgementsAndCurrentTarget(t *testing.T) {
+	h := &Hub{ctx: t.Context(), enabled: true, usable: true, configKey: "synthetic", watchers: make(map[uint64]*watcher)}
+	_, _, _ = h.Subscribe("follow-denied", 111)
+	_, _, _ = h.Subscribe("notice-denied", 222)
+	_, off, _ := h.Subscribe("accepted", 333)
+	snapshot, _ := h.snapshot()
+	client := &fakeHubClient{
+		rejectFollow: map[uint32]error{111: errProtocolRejected},
+		rejectNotice: map[uint32]error{222: errProtocolRejected},
+	}
+	followed, subscribed := map[uint32]bool{}, map[uint32]bool{}
+	rejected := map[uint32]targetRejection{}
+	setup := func() RuntimeStatus {
+		t.Helper()
+		if _, err := h.setupTargets(t.Context(), client, snapshot.targets, followed, subscribed, rejected); err != nil {
+			t.Fatal(err)
+		}
+		h.setConnectedStatus(snapshot, subscribed)
+		return h.Status()
+	}
+	first := setup()
+	if first.ReadyTargets != 1 || first.Confirmed(111) || first.Confirmed(222) || !first.Confirmed(333) {
+		t.Fatal("only the fully acknowledged target should be ready", first)
+	}
+	delete(rejected, 222)
+	delete(client.rejectNotice, 222)
+	if updated := setup(); !updated.Confirmed(222) || updated.Confirmed(111) || first.Confirmed(222) {
+		t.Fatal("retry did not update only the recovered target", updated)
+	}
+	off()
+	h.setConnectedStatus(snapshot, subscribed)
+	if status := h.Status(); status.Confirmed(333) || !status.Confirmed(222) {
+		t.Fatal("stale setup revived a removed target or lost the remaining one", status)
+	}
+	h.Configure(false, "", "")
+	h.setConnectedStatus(snapshot, subscribed)
+	if h.Status().Confirmed(222) {
+		t.Fatal("disabled listener retained a subscription")
 	}
 }
 

@@ -123,7 +123,7 @@
   "Low-priority interval (seconds)": "低优先级间隔（秒）",
   "Between requests (seconds)": "请求间隔（秒）",
   "Queue calculator · %d eligible streamers\nEstimated cadence: normal %s  /  low priority %s\nQueue floor: %s. Network latency can increase these estimates.": "队列估算 · %d 位待检查主播\n预计检查间隔：普通优先级 %s / 低优先级 %s\n队列最短周期：%s。网络延迟可能使实际间隔更长。",
-  "Native-only mode checks inactive accounts once an hour until BIGO returns their numeric ID (UID).": "仅使用原生通知时，每小时检查一次不活跃的账号，直到 BIGO 返回该账号的数字 ID（UID）。",
+  "Native-only mode checks inactive accounts hourly while their live notifications are unconfirmed.": "仅使用原生通知时，如果尚未确认开播通知订阅，每小时会检查一次不活跃的账号。",
   "Promote low-priority streamers when live": "开播后提高低优先级主播的优先级",
   "Move a low-priority account to the normal queue after recording starts.": "开始录制后，将低优先级主播移至普通优先级队列。",
   "One BIGO account, native notifications, and your recording workflow.": "配置 BIGO 账号、原生通知和录制选项。",

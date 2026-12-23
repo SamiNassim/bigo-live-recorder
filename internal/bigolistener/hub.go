@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +60,16 @@ type RuntimeStatus struct {
 	Connected    bool   `json:"connected"`
 	ReadyTargets int    `json:"ready_targets"`
 	TotalTargets int    `json:"total_targets"`
+	confirmed    *subscriptions
+}
+
+// Keep snapshots comparable and never share the worker's mutable setup maps.
+type subscriptions struct{ uids map[uint32]bool }
+
+// Confirmed requires both an active connection and BIGO's acknowledgement of
+// the follow and live-notice settings for this UID.
+func (s RuntimeStatus) Confirmed(uid uint32) bool {
+	return s.Connected && uid != 0 && s.confirmed != nil && s.confirmed.uids[uid]
 }
 
 type hubSnapshot struct {
@@ -285,13 +296,9 @@ func (h *Hub) Subscribe(publicID string, targetUID uint32) (<-chan Notification,
 	h.watchers[id] = w
 	h.version++
 	if h.enabled && h.usable {
-		h.status = RuntimeStatus{
-			State:        "connecting",
-			Message:      "Updating BIGO native subscriptions.",
-			Connected:    h.status.Connected,
-			ReadyTargets: h.status.ReadyTargets,
-			TotalTargets: h.uniqueTargetCountLocked(),
-		}
+		h.status.State = "connecting"
+		h.status.Message = "Updating BIGO native subscriptions."
+		h.status.TotalTargets = h.uniqueTargetCountLocked()
 	}
 	h.signalTargetChangeLocked()
 	h.mu.Unlock()
@@ -305,6 +312,10 @@ func (h *Hub) Subscribe(publicID string, targetUID uint32) (<-chan Notification,
 				h.version++
 				if h.enabled && h.usable && len(h.watchers) == 0 {
 					h.status = RuntimeStatus{State: "idle", Message: "Waiting for an active BIGO monitor."}
+				} else if h.status.confirmed != nil && !h.watchingLocked(targetUID) {
+					uids := maps.Clone(h.status.confirmed.uids)
+					delete(uids, targetUID)
+					h.status = connectedStatus(uids, h.uniqueTargetCountLocked())
 				}
 				h.signalTargetChangeLocked()
 			}
@@ -312,6 +323,15 @@ func (h *Hub) Subscribe(publicID string, targetUID uint32) (<-chan Notification,
 		})
 	}
 	return w.events, unsubscribe, nil
+}
+
+func (h *Hub) watchingLocked(uid uint32) bool {
+	for _, w := range h.watchers {
+		if w.targetUID == uid {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Hub) uniqueTargetCountLocked() int {
@@ -573,7 +593,7 @@ func (h *Hub) connectAndListen(
 			h.info(subscriptionMessage(readyTargetCount, len(activeSnapshot.targets)))
 			announcedVersion = activeSnapshot.version
 		}
-		h.setConnectedStatus(readyTargetCount, len(activeSnapshot.targets))
+		h.setConnectedStatus(activeSnapshot, subscribed)
 		if notices.expire(time.Now()) {
 			h.dispatch(noticeIdentity{})
 		}
@@ -640,8 +660,29 @@ func (h *Hub) setStatus(status RuntimeStatus) {
 	h.mu.Unlock()
 }
 
-func (h *Hub) setConnectedStatus(ready, total int) {
+func (h *Hub) setConnectedStatus(snapshot hubSnapshot, subscribed map[uint32]bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	// A configuration or target change can overtake a completed setup.
+	if h.configKey != snapshot.configKey || h.version != snapshot.version || h.ctx != nil && h.ctx.Err() != nil {
+		return
+	}
+	if h.status.Connected && h.status.State != "connecting" && h.status.TotalTargets == len(snapshot.targets) &&
+		h.status.confirmed != nil && maps.Equal(h.status.confirmed.uids, subscribed) {
+		return
+	}
+	h.status = ConnectedStatus(subscribed, len(snapshot.targets))
+}
+
+// ConnectedStatus snapshots the UIDs with confirmed native notifications.
+func ConnectedStatus(subscribed map[uint32]bool, total int) RuntimeStatus {
+	return connectedStatus(maps.Clone(subscribed), total)
+}
+
+func connectedStatus(subscribed map[uint32]bool, total int) RuntimeStatus {
+	ready := len(subscribed)
 	status := RuntimeStatus{Connected: true, ReadyTargets: ready, TotalTargets: total}
+	status.confirmed = &subscriptions{subscribed}
 	status.Message = subscriptionMessage(ready, total)
 	switch {
 	case total > 0 && ready == total:
@@ -651,7 +692,7 @@ func (h *Hub) setConnectedStatus(ready, total int) {
 	default:
 		status.State = "unavailable"
 	}
-	h.setStatus(status)
+	return status
 }
 
 func subscriptionMessage(ready, total int) string {

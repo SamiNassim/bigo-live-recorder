@@ -213,14 +213,17 @@ recordings are not polled; their audio and video continue downloading normally.
 The profile may reappear when the streamer signs in again. The app checks these
 accounts at every startup along with other monitored streamers.
 
-- **Native-only mode** checks an inactive account once an hour if the app
-  doesn't have the streamer's numeric ID (UID). As soon as BIGO returns the
-  UID, the app stops hourly checks and listens for native notifications.
+- **Native-only mode** checks an inactive account once an hour until BIGO
+  confirms live notifications for that streamer. This includes accounts
+  with a saved numeric ID (UID) whose subscription is pending or rejected.
+  If the connection drops, the hourly schedule resumes from the last check.
 - **With polling enabled**, the app waits at least an hour between routine
   checks and keeps any longer low-priority interval. A live notification for
   that streamer can trigger an earlier check.
 
-To check again manually, pause and resume monitoring.
+**Listening** in the **Next check** column means the listener is connected
+and BIGO has confirmed both the follow and live notifications for that
+streamer. To check again manually, pause and resume monitoring.
 
 ## Pause and resume
 

@@ -172,6 +172,44 @@ func TestInactiveNativeAccountRetriesHourlyUntilUIDResolves(t *testing.T) {
 	})
 }
 
+func TestInactiveScheduleTracksConfirmationForThisUID(t *testing.T) {
+	cfg := state.Defaults()
+	cfg.Cookie = "synthetic-cookie"
+	checked := time.Now().Add(-40 * time.Minute)
+	due := checked.Add(time.Hour)
+	it := &item{initial: true, inactive: true, row: Row{
+		Streamer: state.Streamer{ID: "hidden", UID: 123}, Status: "Account inactive", LastCheck: checked,
+	}}
+	other := bigolistener.ConnectedStatus(map[uint32]bool{456: true}, 2)
+	confirmed := bigolistener.ConnectedStatus(map[uint32]bool{123: true}, 2)
+	for _, step := range []struct {
+		listener bigolistener.RuntimeStatus
+		want     time.Time
+	}{
+		{other, due},
+		{confirmed, time.Time{}},
+		{bigolistener.RuntimeStatus{State: "retrying"}, due},
+		{confirmed, time.Time{}},
+		{other, due},
+	} {
+		it.syncInactiveCheck(cfg, step.listener)
+		if !it.row.NextCheck.Equal(step.want) || it.eligible(cfg) != !step.want.IsZero() {
+			t.Fatalf("listener %s scheduled %v, want %v", step.listener.State, it.row.NextCheck, step.want)
+		}
+	}
+	it.pending, it.row.NextCheck = true, checked
+	it.syncInactiveCheck(cfg, confirmed)
+	if !it.eligible(cfg) || !it.row.NextCheck.Equal(checked) {
+		t.Fatal("confirmation suppressed an incoming signal")
+	}
+	cfg.PollingBackup = true
+	it.pending, it.row.NextCheck = false, due
+	it.syncInactiveCheck(cfg, confirmed)
+	if !it.eligible(cfg) || !it.row.NextCheck.Equal(due) {
+		t.Fatal("confirmation suppressed explicit backup polling")
+	}
+}
+
 func TestInactiveNativeAccountWakesOnIdentifiedNotification(t *testing.T) {
 	store, log := fixture(t, true, false)
 	cfg := store.Config()
@@ -198,8 +236,8 @@ func TestInactiveNativeAccountWakesOnIdentifiedNotification(t *testing.T) {
 	e.wakeUp()
 	waitFor(t, func() bool { return e.Snapshot().InitialChecks.Completed == 1 })
 	row := e.Snapshot().Rows[0]
-	if row.Status != "Account inactive" || !row.NextCheck.IsZero() || e.next() != "" || row.Streamer.UID != 123 {
-		t.Fatal("native-only monitoring scheduled a retry or lost the UID", row)
+	if row.Status != "Account inactive" || row.NextCheck.Sub(row.LastCheck) != time.Hour || e.next() != "" || row.Streamer.UID != 123 {
+		t.Fatal("an unconfirmed native subscription needs an hourly check", row)
 	}
 	notify := func(attributed bool) {
 		ch := make(chan bigolistener.Notification, 1)

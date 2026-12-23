@@ -17,6 +17,7 @@ import (
 
 	"bigo-live-recorder/internal/assets"
 	"bigo-live-recorder/internal/bigo"
+	"bigo-live-recorder/internal/bigolistener"
 	"bigo-live-recorder/internal/fault"
 	"bigo-live-recorder/internal/logging"
 	"bigo-live-recorder/internal/monitor"
@@ -603,11 +604,7 @@ func (a *application) choosePath(directory bool, destination *string) {
 }
 
 func (a *application) seedPreview() {
-	a.snapshot.Listener.State = "connected"
-	a.snapshot.Listener.Connected = true
-	a.snapshot.Listener.ReadyTargets = 6
-	a.snapshot.Listener.TotalTargets = 6
-	a.snapshot.Listener.Message = "Shared native listener connected · 6 subscriptions ready"
+	confirmed := make(map[uint32]bool)
 	for i, name := range []string{"Luna", "Maya", "Nora", "Clara", "Sofia", "Elena"} {
 		s := state.Streamer{ID: fmt.Sprintf("100120%d", i), Name: name, AddedAt: time.Now().Add(-24 * time.Hour), LastRecordedAt: time.Now().Add(-time.Duration(i) * time.Hour)}
 		r := monitor.Row{Streamer: s, Status: "Offline", LastCheck: time.Now().Add(-time.Minute), LiveCheckedAt: time.Now().Add(-time.Minute)}
@@ -621,6 +618,9 @@ func (a *application) seedPreview() {
 			r.Status = "Monitoring paused"
 			r.Streamer.Paused = true
 			a.snapshot.MonitoringPaused++
+		} else {
+			r.Streamer.UID = uint32(i + 1)
+			confirmed[r.Streamer.UID] = true
 		}
 		if i == 3 {
 			r.Status = "Live"
@@ -633,6 +633,7 @@ func (a *application) seedPreview() {
 		}
 		a.snapshot.Rows = append(a.snapshot.Rows, r)
 	}
+	a.snapshot.Listener = bigolistener.ConnectedStatus(confirmed, len(confirmed))
 	a.snapshot.QueueTargets = len(a.snapshot.Rows) - a.snapshot.MonitoringPaused - a.snapshot.Recording
 }
 

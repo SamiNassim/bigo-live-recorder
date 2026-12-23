@@ -81,7 +81,7 @@ type item struct {
 	row               Row
 	initial           bool
 	pending           bool
-	retryInactiveUID  bool
+	inactive          bool
 	retryUntil        time.Time
 	lastSignal        time.Time
 	signalVersion     uint64
@@ -516,17 +516,21 @@ func (e *Engine) SnapshotIfChanged(previous Snapshot) (Snapshot, bool) {
 	return e.snapshot(&previous)
 }
 
-func (e *Engine) snapshot(previous *Snapshot) (Snapshot, bool) {
-	var listener bigolistener.RuntimeStatus
+func (e *Engine) listenerStatus() bigolistener.RuntimeStatus {
 	if e.hub != nil {
-		listener = e.hub.Status()
+		return e.hub.Status()
 	}
-	s := Snapshot{Listener: listener}
+	return bigolistener.RuntimeStatus{}
+}
+
+func (e *Engine) snapshot(previous *Snapshot) (Snapshot, bool) {
 	cfg := e.store.Config()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	s := Snapshot{Listener: e.listenerStatus()}
 	unresolvedInactive := 0
 	for _, it := range e.items {
+		it.syncInactiveCheck(cfg, s.Listener)
 		if it.row.Startup && !it.row.Streamer.Paused {
 			s.InitialChecks.Total++
 			if !it.row.LastCheck.IsZero() {
@@ -653,6 +657,7 @@ func (e *Engine) reconcile() {
 	cfg, data := e.store.Config(), e.store.Data()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	listener := e.listenerStatus()
 	seen := make(map[string]bool, len(data.Streamers))
 	for _, s := range data.Streamers {
 		seen[s.ID] = true
@@ -706,6 +711,7 @@ func (e *Engine) reconcile() {
 			it.row.Status = "Setup needed"
 			it.row.NextCheck = time.Time{}
 		}
+		it.syncInactiveCheck(cfg, listener)
 		if !it.eligible(cfg) && it.handle == nil {
 			it.row.NextCheck = time.Time{}
 		}
@@ -769,6 +775,7 @@ func (e *Engine) next() string {
 	defer e.mu.Unlock()
 	var chosen *item
 	var id string
+	listener := e.listenerStatus()
 	for key, it := range e.items {
 		if it.row.Streamer.Paused || it.handle != nil {
 			continue
@@ -776,6 +783,7 @@ func (e *Engine) next() string {
 		if it.solo != nil && it.solo.status == bigo.SoloAway && !it.pending && !it.solo.gap {
 			continue
 		}
+		it.syncInactiveCheck(cfg, listener)
 		if !it.eligible(cfg) {
 			continue
 		}
@@ -795,7 +803,21 @@ func (e *Engine) next() string {
 
 func (it *item) eligible(c state.Config) bool {
 	return !it.initial || it.pending || !c.NativeListening || c.PollingBackup ||
-		it.retryInactiveUID && it.row.Streamer.UID == 0
+		it.inactive && !it.row.NextCheck.IsZero()
+}
+
+// Subscription setup runs independently of presence checks. Anchor the
+// fallback to the last check so reconnects cannot postpone it indefinitely.
+func (it *item) syncInactiveCheck(cfg state.Config, listener bigolistener.RuntimeStatus) {
+	if !it.inactive || !cfg.NativeListening || cfg.PollingBackup || !it.initial || it.pending ||
+		it.handle != nil || it.row.Streamer.Paused || it.row.Status == "Setup needed" {
+		return
+	}
+	if listener.Confirmed(it.row.Streamer.UID) {
+		it.row.NextCheck = time.Time{}
+	} else if it.row.NextCheck.IsZero() {
+		it.row.NextCheck = it.row.LastCheck.Add(inactiveCheckInterval)
+	}
 }
 
 func (e *Engine) listen(ctx context.Context, id string, ch <-chan bigolistener.Notification) {
@@ -960,15 +982,14 @@ func (e *Engine) check(id string) {
 		e.subscribeLocked(it)
 	}
 	inactive := errors.Is(err, bigo.ErrAccountInactive) && stream.Alive != 1
-	// A 407 without a UID leaves no native subscription to wake us. Keep the
-	// hourly lookup through temporary failures, ending it as soon as we have a UID.
-	it.retryInactiveUID = cfg.NativeListening && !cfg.PollingBackup &&
-		it.row.Streamer.UID == 0 && (inactive || it.retryInactiveUID)
-	if it.retryInactiveUID {
+	// A failed lookup alone cannot establish that a hidden profile returned.
+	it.inactive = inactive || it.inactive && err != nil && stream.Alive != 1
+	if it.inactive && cfg.NativeListening && !cfg.PollingBackup {
 		it.row.NextCheck = it.row.LastCheck.Add(inactiveCheckInterval)
 	}
 	if inactive {
 		it.markInactive(cfg, signalAtStart)
+		it.syncInactiveCheck(cfg, e.listenerStatus())
 		if !wasInactive {
 			e.log.Write("INFO", id, "Account inactive (BIGO presence code 407).")
 		}
@@ -1004,6 +1025,7 @@ func (e *Engine) check(id string) {
 		if it.pending {
 			it.row.NextCheck = time.Now().Add(15 * time.Second)
 		}
+		it.syncInactiveCheck(cfg, e.listenerStatus())
 		if previousError != it.row.Error {
 			e.log.WriteError("WARN", id, it.row.Error+". "+retryMessage(cfg, it), err)
 		}
@@ -1200,9 +1222,7 @@ func (it *item) markInactive(cfg state.Config, signalAtStart uint64) {
 	}
 	it.pending = false
 	it.retryUntil = time.Time{}
-	if !it.eligible(cfg) {
-		it.row.NextCheck = time.Time{}
-	} else {
+	if !cfg.NativeListening || cfg.PollingBackup {
 		it.row.NextCheck = maxTime(it.row.NextCheck, it.row.LastCheck.Add(inactiveCheckInterval))
 	}
 }

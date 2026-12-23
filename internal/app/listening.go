@@ -16,7 +16,7 @@ func nextCheckText(c *ui.Context, row monitor.Row, visible, listening bool) stri
 		}
 		return "In " + duration(remaining)
 	}
-	if listening && !row.InactiveWithoutUID() {
+	if listening {
 		return "Listening"
 	}
 	return "—"

@@ -46,7 +46,6 @@ func (a *application) streamers(c *ui.Context) {
 		} else {
 			columns := []ui.TableColumn{{Title: a.tr("Streamer"), MinWidth: 160}, {Title: a.tr("Status"), Width: 160}, {Title: a.tr("Duration"), Width: 80}, {Title: a.tr("Last recorded"), Width: 140}, {Title: a.tr("Next check"), Width: 100}, {Title: a.tr("Priority"), Width: 80}, {Title: "", ID: "actions", Width: 52, Fixed: true}}
 			cfg := a.store.Config()
-			listening := a.snapshot.Listener.Connected && cfg.NativeListening
 			first, last := a.streamList.Visible()
 			ui.Table(c, &a.streamList, columns, len(rows), func(row, col int) {
 				r := rows[row]
@@ -129,6 +128,7 @@ func (a *application) streamers(c *ui.Context) {
 				case 3:
 					ui.Text(c, a.timestamp(r.Streamer.LastRecordedAt)).FontSize(11).TextColor(t.TextMuted)
 				case 4:
+					listening := cfg.NativeListening && a.snapshot.Listener.Confirmed(r.Streamer.UID)
 					label := nextCheckText(c, r, row >= first && row <= last, listening)
 					color := t.TextMuted
 					if label == "Listening" {
@@ -318,7 +318,7 @@ func (a *application) pollingQueue(c *ui.Context) {
 			normal, cold := monitor.EffectiveIntervals(cfg, max(eligible, 0))
 			ui.Text(c, a.tr("Queue calculator · %d eligible streamers\nEstimated cadence: normal %s  /  low priority %s\nQueue floor: %s. Network latency can increase these estimates.", eligible, a.duration(normal), a.duration(cold), a.duration(time.Duration(max(eligible, 0)*cfg.RequestDelaySeconds)*time.Second))).Padding(14).FillWidth().Radius(6).Background(c.Theme().Accent.Alpha(0.08)).FontSize(12)
 			if inactive {
-				ui.Text(c, a.tr("Native-only mode checks inactive accounts once an hour until BIGO returns their numeric ID (UID).")).FontSize(11).TextColor(c.Theme().TextMuted)
+				ui.Text(c, a.tr("Native-only mode checks inactive accounts hourly while their live notifications are unconfirmed.")).FontSize(11).TextColor(c.Theme().TextMuted)
 			}
 			a.toggle(c, a.tr("Promote low-priority streamers when live"), a.tr("Move a low-priority account to the normal queue after recording starts."), &a.cfg.AutoPromote)
 		})
