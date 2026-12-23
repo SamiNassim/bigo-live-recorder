@@ -5,8 +5,10 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"bigo-live-recorder/internal/bigo"
+	"bigo-live-recorder/internal/bigolistener"
 	"bigo-live-recorder/internal/logging"
 	"bigo-live-recorder/internal/state"
 )
@@ -22,6 +24,144 @@ func (c *presenceSourceClient) Presence(ctx context.Context, id string) (bigo.St
 
 func webOfflineFixture() bigo.Stream {
 	return bigo.Stream{UID: 123, RoomID: "0"}
+}
+
+func TestInactiveAccountCheckedAtEveryStartup(t *testing.T) {
+	store, log := fixture(t, true, true)
+	var calls atomic.Int64
+	client := &presenceSourceClient{
+		sourceClient: sourceClient{check: func(context.Context, string) (bigo.Stream, error) {
+			return bigo.Stream{}, nil
+		}},
+		presence: func(context.Context, string) (bigo.Stream, error) {
+			if calls.Add(1) == 1 {
+				return bigo.Stream{}, bigo.ErrAccountInactive
+			}
+			return webOfflineFixture(), nil
+		},
+	}
+	for launch, want := range []string{"Account inactive", "Offline"} {
+		e := newEngine(store, log, client, nil)
+		e.wakeUp()
+		waitFor(t, func() bool { return e.Snapshot().InitialChecks.Completed == 1 })
+		e.Close()
+		s := e.Snapshot()
+		row := s.Rows[0]
+		if row.Status != want || row.Error != "" || !row.Startup || calls.Load() != int64(launch+1) {
+			t.Fatal("expected one presence check per launch", row, calls.Load())
+		}
+		if s.Listener.TotalTargets != launch {
+			t.Fatal("only a resolved account should count towards subscriptions", s.Listener)
+		}
+		delay := time.Hour
+		if launch == 1 {
+			delay = interval(store.Config(), false)
+		}
+		if got := row.NextCheck.Sub(row.LastCheck); got != delay {
+			t.Fatalf("check after %s, want %s", got, delay)
+		}
+	}
+}
+
+func TestInactivePresenceClearsLiveStateAndShortRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		low  bool
+		want time.Duration
+	}{
+		{"normal", false, time.Hour},
+		{"longer low priority interval", true, 2 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, log := fixture(t, false, false)
+			cfg := store.Config()
+			cfg.ColdSeconds = 7200
+			if err := store.SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Update(func(d *state.Data) error {
+				d.Streamers[0].RecordingPaused = true
+				d.Streamers[0].LowPriority = tc.low
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			client := &presenceSourceClient{presence: func(context.Context, string) (bigo.Stream, error) {
+				return bigo.Stream{}, bigo.ErrAccountInactive
+			}}
+			e := &Engine{ctx: t.Context(), store: store, log: log, client: client, items: make(map[string]*item)}
+			e.reconcile()
+			it := e.items["test"]
+			it.row.Live, it.row.LiveCheckedAt, it.row.RoomKind = true, time.Now(), bigo.RoomAudioMultiGuest
+			it.pending, it.retryUntil, it.bootstrapFailures = true, time.Now().Add(time.Minute), 1
+			e.check("test")
+			e.reconcile()
+			if it.row.Status != "Account inactive" || it.row.Error != "" || it.row.Live || !it.row.LiveCheckedAt.IsZero() || it.row.RoomKind != bigo.RoomUnknown {
+				t.Fatal("stale live or error state", it.row)
+			}
+			if !it.initial || it.bootstrapFailures != 0 || it.pending || !it.retryUntil.IsZero() || e.next() != "" || it.row.NextCheck.Sub(it.row.LastCheck) != tc.want {
+				t.Fatal("inactive account retained a fast retry", it.row)
+			}
+			it.row.NextCheck = time.Now().Add(-time.Second)
+			if e.next() != "test" {
+				t.Fatal("inactive account never became eligible again")
+			}
+			e.check("test")
+			if entries := log.Entries(); len(entries) != 1 || entries[0].Level != "INFO" {
+				t.Fatal("repeated inactive checks produced warnings or duplicate logs", entries)
+			}
+		})
+	}
+}
+
+func TestInactiveNativeAccountWakesOnIdentifiedNotification(t *testing.T) {
+	store, log := fixture(t, true, false)
+	cfg := store.Config()
+	cfg.Cookie = "synthetic-cookie"
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var checks, starts atomic.Int64
+	client := &presenceSourceClient{
+		sourceClient: sourceClient{check: func(context.Context, string) (bigo.Stream, error) {
+			if checks.Add(1) == 1 {
+				return webOfflineFixture(), nil
+			}
+			return sourceFixture(), nil
+		}},
+		presence: func(context.Context, string) (bigo.Stream, error) {
+			return bigo.Stream{}, bigo.ErrAccountInactive
+		},
+	}
+	e := newEngine(store, log, client, func(context.Context, state.Streamer, bigo.Stream, state.Config) (activeRecording, error) {
+		return testRecording(&starts), nil
+	})
+	defer e.Close()
+	e.wakeUp()
+	waitFor(t, func() bool { return e.Snapshot().InitialChecks.Completed == 1 })
+	row := e.Snapshot().Rows[0]
+	if row.Status != "Account inactive" || !row.NextCheck.IsZero() || e.next() != "" || row.Streamer.UID != 123 {
+		t.Fatal("native-only monitoring scheduled a retry or lost the UID", row)
+	}
+	notify := func(attributed bool) {
+		ch := make(chan bigolistener.Notification, 1)
+		ch <- bigolistener.Notification{Attributed: attributed}
+		close(ch)
+		e.listen(e.ctx, "test", ch)
+	}
+	notify(false)
+	e.mu.Lock()
+	it := e.items["test"]
+	listening, pending := it.subUID == 123 && it.unsubscribe != nil, it.pending
+	e.mu.Unlock()
+	if !listening || pending || checks.Load() != 1 {
+		t.Fatal("missing subscription or generic notice bypassed the inactive delay")
+	}
+	notify(true)
+	waitFor(t, func() bool { return e.Snapshot().Recording == 1 })
+	if checks.Load() != 2 || starts.Load() != 1 {
+		t.Fatal("reactivation did not start exactly one recording")
+	}
 }
 
 func TestNativePlaybackInfoResolvesAppOnlyBroadcast(t *testing.T) {

@@ -22,6 +22,8 @@ import (
 	"bigo-live-recorder/internal/state"
 )
 
+const inactiveCheckInterval = time.Hour
+
 type Row struct {
 	Streamer                        state.Streamer
 	Status                          string
@@ -33,6 +35,13 @@ type Row struct {
 	LiveCheckedAt                   time.Time
 	RoomKind                        bigo.RoomKind
 }
+
+// InactiveWithoutUID identifies profiles that cannot receive native events
+// until a later check resolves their identity.
+func (r Row) InactiveWithoutUID() bool {
+	return r.Status == "Account inactive" && r.Streamer.UID == 0
+}
+
 type Snapshot struct {
 	Rows                                         []Row
 	Listener                                     bigolistener.RuntimeStatus
@@ -236,6 +245,10 @@ func (e *Engine) playbackInfo(ctx context.Context, streamer state.Streamer, cfg 
 	}
 	presence, presenceErr := e.client.Presence(ctx, streamer.ID)
 	if presenceErr != nil {
+		if source.Alive == 1 && errors.Is(presenceErr, bigo.ErrAccountInactive) {
+			// A hidden profile does not invalidate a live studio response.
+			return source, err
+		}
 		return source, errors.Join(err, presenceErr)
 	}
 	if source.UID != 0 && presence.UID != 0 && source.UID != presence.UID {
@@ -511,6 +524,7 @@ func (e *Engine) snapshot(previous *Snapshot) (Snapshot, bool) {
 	cfg := e.store.Config()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	unresolvedInactive := 0
 	for _, it := range e.items {
 		if it.row.Startup && !it.row.Streamer.Paused {
 			s.InitialChecks.Total++
@@ -526,13 +540,15 @@ func (e *Engine) snapshot(previous *Snapshot) (Snapshot, bool) {
 		}
 		if it.row.Streamer.Paused {
 			s.MonitoringPaused++
+		} else if it.row.InactiveWithoutUID() {
+			unresolvedInactive++
 		}
 		if it.row.Streamer.RecordingPaused {
 			s.RecordingPaused++
 		}
 	}
 	if cfg.NativeListening {
-		s.Listener.TotalTargets = len(e.items) - s.MonitoringPaused
+		s.Listener.TotalTargets = len(e.items) - s.MonitoringPaused - unresolvedInactive
 		if s.Listener.Connected && s.Listener.ReadyTargets < s.Listener.TotalTargets {
 			s.Listener.State = "partial"
 			s.Listener.Message = fmt.Sprintf("Native connection active; %d/%d subscriptions ready. Some targets are still resolving or need attention.", s.Listener.ReadyTargets, s.Listener.TotalTargets)
@@ -791,6 +807,12 @@ func (e *Engine) listen(ctx context.Context, id string, ch <-chan bigolistener.N
 			}
 			e.mu.Lock()
 			it := e.items[id]
+			// Generic notifications fan out to every subscription. Only a
+			// notification for this account should bypass its inactive delay.
+			if it != nil && !n.Attributed && it.row.Status == "Account inactive" && time.Since(it.row.LastCheck) < inactiveCheckInterval {
+				e.mu.Unlock()
+				continue
+			}
 			if it != nil && (it.handle == nil || it.solo != nil || it.row.Streamer.RecordingPaused) && !it.row.Streamer.Paused &&
 				(it.solo != nil || time.Since(it.lastSignal) > 30*time.Second || n.Attributed && time.Since(it.lastAttributed) > 30*time.Second) {
 				it.lastSignal = time.Now()
@@ -833,6 +855,7 @@ func (e *Engine) check(id string) {
 		e.mu.Unlock()
 		return
 	}
+	wasInactive := it.row.Status == "Account inactive"
 	it.row.Status = "Checking"
 	needsUID := it.row.Streamer.UID == 0
 	bootstrap := !it.initial
@@ -868,7 +891,7 @@ func (e *Engine) check(id string) {
 		}
 		e.log.Write("INFO", id, fmt.Sprintf("Playback check found %s (%s since host return).", outcome, time.Since(returnTime).Round(time.Millisecond)))
 	}
-	if !presenceOnly && stream.UID == 0 && needsUID && e.store.Config().NativeListening {
+	if !presenceOnly && stream.UID == 0 && needsUID && e.store.Config().NativeListening && !errors.Is(err, bigo.ErrAccountInactive) {
 		if presence, presenceErr := e.client.Presence(e.ctx, id); presenceErr == nil {
 			stream.UID = presence.UID
 		} else if err == nil {
@@ -908,7 +931,7 @@ func (e *Engine) check(id string) {
 	}
 	it.initial = true
 	it.row.LastCheck = time.Now()
-	it.row.NextCheck = time.Now().Add(interval(cfg, it.row.Streamer.LowPriority))
+	it.row.NextCheck = it.row.LastCheck.Add(interval(cfg, it.row.Streamer.LowPriority))
 	if stream.UID != 0 {
 		it.row.Streamer.UID = stream.UID
 		if stream.Name != "" {
@@ -933,6 +956,13 @@ func (e *Engine) check(id string) {
 	}
 	if cfg.NativeListening {
 		e.subscribeLocked(it)
+	}
+	if errors.Is(err, bigo.ErrAccountInactive) && stream.Alive != 1 {
+		it.markInactive(cfg, signalAtStart)
+		if !wasInactive {
+			e.log.Write("INFO", id, "Account inactive (BIGO presence code 407).")
+		}
+		return
 	}
 	// A withheld web URL does not prevent native playback. Keep all other API
 	// failures on their existing retry path, including missing authentication.
@@ -1141,6 +1171,30 @@ func (e *Engine) check(id string) {
 		return
 	}
 	e.notifyRecording(it, firstPath)
+}
+
+// A hidden profile completes the check, including at startup. Keep the
+// subscription, but discard short retries for the signal we just checked.
+func (it *item) markInactive(cfg state.Config, signalAtStart uint64) {
+	it.stopSolo()
+	it.row.Status = "Account inactive"
+	it.row.Error = ""
+	it.row.Live = false
+	it.row.LiveCheckedAt = time.Time{}
+	it.row.RoomKind = bigo.RoomUnknown
+	it.pausedRoom = ""
+	it.bootstrapFailures = 0
+	if it.pending && it.identifiedSignal && it.signalVersion != signalAtStart {
+		it.row.NextCheck = time.Now()
+		return
+	}
+	it.pending = false
+	it.retryUntil = time.Time{}
+	if cfg.NativeListening && !cfg.PollingBackup {
+		it.row.NextCheck = time.Time{}
+	} else {
+		it.row.NextCheck = maxTime(it.row.NextCheck, it.row.LastCheck.Add(inactiveCheckInterval))
+	}
 }
 
 func (e *Engine) completed(it *item) {

@@ -24,6 +24,7 @@ const apiBase = "https://ta.bigo.tv/official_website"
 
 var ErrLoginRequired = fault.Action("BIGO could not authenticate the saved account; check BIGO Account in Settings", nil)
 var ErrURLWithheld = errors.New("streamer is live but BIGO supplied no playback URL")
+var ErrAccountInactive = errors.New("BIGO account inactive (presence code 407)")
 
 type Account struct {
 	ID     string `json:"bigo_id"`
@@ -280,6 +281,9 @@ func (c *Client) Presence(ctx context.Context, id string) (Stream, error) {
 	if err != nil {
 		return p.Data, err
 	}
+	if p.Code == 407 {
+		return Stream{}, ErrAccountInactive
+	}
 	if p.Code != 0 {
 		return p.Data, fmt.Errorf("BIGO presence rejected: code=%d", p.Code)
 	}
@@ -301,6 +305,8 @@ func (c *Client) Check(ctx context.Context, id string) (Stream, error) {
 		if presence, err := c.Presence(ctx, id); err == nil {
 			p.Data.Alive = presence.Alive
 			p.Data.UID = presence.UID
+		} else if errors.Is(err, ErrAccountInactive) && p.Data.Alive != 1 {
+			return p.Data, err
 		}
 		return p.Data, ErrLoginRequired
 	}

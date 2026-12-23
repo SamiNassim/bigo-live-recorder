@@ -63,3 +63,36 @@ func TestListeningStateDoesNotScheduleClockRedraws(t *testing.T) {
 		t.Fatal("Listening scheduled unnecessary redraws or disappeared")
 	}
 }
+
+func TestInactiveAccountStatusAndFilter(t *testing.T) {
+	for _, theme := range []string{"light", "dark"} {
+		t.Run(theme, func(t *testing.T) {
+			a := accountFixture(t)
+			a.cfg.Theme = theme
+			a.snapshot.Listener.Connected = true
+			a.snapshot.Rows = []monitor.Row{
+				{Streamer: state.Streamer{ID: "hidden"}, Status: "Account inactive"},
+				{Streamer: state.Streamer{ID: "offline"}, Status: "Offline"},
+				{Streamer: state.Streamer{ID: "failed"}, Status: "Needs attention"},
+			}
+			tt := ui.NewTester(a.view, 1050, 650)
+			if !tt.HasText("⊘  Account inactive") || !tt.HasText("●  Offline") || !tt.HasText("●  Needs attention") {
+				t.Fatal("account states are not distinguishable", tt.Texts())
+			}
+			if err := tt.Click("All statuses"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.Click("Account inactive"); err != nil {
+				t.Fatal(err)
+			}
+			if a.status != "Account inactive" || len(a.streamerRows()) != 1 || !tt.HasText("hidden") || tt.HasText("Listening") {
+				t.Fatal("inactive filter or unresolved subscription is incorrect", tt.Texts())
+			}
+			a.snapshot.Rows[0].Streamer.UID = 123
+			tt.Frame()
+			if !tt.HasText("Listening") {
+				t.Fatal("inactive account with a saved UID lost its listener")
+			}
+		})
+	}
+}

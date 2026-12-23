@@ -3,11 +3,53 @@ package bigo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
+
+func TestInactiveAccountRequiresBigoPresenceCode407(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		inactive bool
+	}{
+		{"hidden profile", 200, `{"code":407,"data":{"alive":1,"uid":123}}`, true},
+		{"other rejection", 200, `{"code":408}`, false},
+		{"proxy authentication", http.StatusProxyAuthRequired, `{"code":407}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					fmt.Fprint(w, `{"code":0,"data":{"needLogin":true}}`)
+					return
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			client := NewClient()
+			client.base, client.http = server.URL, server.Client()
+			client.Configure("", time.Millisecond)
+			stream, err := client.Presence(t.Context(), "demo")
+			if err == nil || errors.Is(err, ErrAccountInactive) != tc.inactive || stream.Alive != 0 || stream.UID != 0 {
+				t.Fatal("unexpected presence result", stream, err)
+			}
+			_, err = client.Check(t.Context(), "demo")
+			want := ErrLoginRequired
+			if tc.inactive {
+				want = ErrAccountInactive
+			}
+			if !errors.Is(err, want) {
+				t.Fatal("unexpected gated studio result", err)
+			}
+		})
+	}
+}
 
 func TestPresenceResolvesNativeRoomAndProfileInOneRequest(t *testing.T) {
 	calls := 0

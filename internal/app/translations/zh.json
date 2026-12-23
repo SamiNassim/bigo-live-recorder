@@ -38,6 +38,8 @@
   "Recording": "录制中",
   "Live": "直播中",
   "Offline": "未开播",
+  "Account inactive": "账号不活跃",
+  "BIGO has hidden this profile (code 407). It may reappear when the streamer signs in again.": "BIGO 已隐藏该主播的个人资料（代码 407）。主播再次登录后，资料可能会重新显示。",
   "Recording paused": "已暂停录制",
   "Monitoring paused": "已暂停监测",
   "Needs attention": "需要处理",

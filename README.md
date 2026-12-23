@@ -209,6 +209,14 @@ and checks when you add/resume a streamer or receive an event. Short, bounded
 retries may follow a live signal or recording interruption. Healthy active
 recordings are not polled; their audio and video continue downloading normally.
 
+**Account inactive** in **Streamers** means BIGO returned presence code 407.
+The profile may reappear when the streamer signs in again. The app checks these
+accounts at every startup along with other monitored streamers. With polling
+enabled, it waits at least an hour between routine checks and keeps any longer
+low-priority interval. A live notification for that streamer can trigger an
+earlier check. Native-only mode keeps listening when the streamer's numeric ID
+is known. To check again manually, pause and resume monitoring.
+
 ## Pause and resume
 
 Open the **…** menu beside a streamer:

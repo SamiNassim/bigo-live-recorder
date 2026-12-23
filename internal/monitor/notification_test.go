@@ -40,6 +40,7 @@ type interruptedCheckClient struct {
 	fakeClient
 	checking chan struct{}
 	finish   chan struct{}
+	checkErr error
 }
 
 func (c *interruptedCheckClient) Check(ctx context.Context, _ string) (bigo.Stream, error) {
@@ -50,7 +51,7 @@ func (c *interruptedCheckClient) Check(ctx context.Context, _ string) (bigo.Stre
 		close(c.checking)
 		select {
 		case <-c.finish:
-			return bigo.Stream{UID: 123}, nil
+			return bigo.Stream{UID: 123}, c.checkErr
 		case <-ctx.Done():
 			return bigo.Stream{}, ctx.Err()
 		}
@@ -60,13 +61,18 @@ func (c *interruptedCheckClient) Check(ctx context.Context, _ string) (bigo.Stre
 }
 
 func TestIdentifiedAlertDuringFallbackCheckIsNotClearedByOldResponse(t *testing.T) {
+	t.Run("offline", func(t *testing.T) { testAlertDuringCheck(t, nil) })
+	t.Run("inactive", func(t *testing.T) { testAlertDuringCheck(t, bigo.ErrAccountInactive) })
+}
+
+func testAlertDuringCheck(t *testing.T, checkErr error) {
 	store, log := fixture(t, true, false)
 	cfg := store.Config()
 	cfg.Cookie = "fixture-cookie"
 	if err := store.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	client := &interruptedCheckClient{checking: make(chan struct{}), finish: make(chan struct{})}
+	client := &interruptedCheckClient{checking: make(chan struct{}), finish: make(chan struct{}), checkErr: checkErr}
 	e := newEngine(store, log, client, func(context.Context, state.Streamer, bigo.Stream, state.Config) (activeRecording, error) {
 		return &fakeRecording{done: make(chan struct{}), started: time.Now()}, nil
 	})

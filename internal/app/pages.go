@@ -24,7 +24,7 @@ func (a *application) streamers(c *ui.Context) {
 	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Background(t.Surface).Border(1, t.Border).Radius(8).Children(func() {
 		ui.Row(c).Padding(16).Gap(10).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 			ui.SearchField(c, &a.query).Placeholder(a.tr("Search streamers…")).Label(a.tr("Search streamers")).Grow(1).MinWidth(140).Height(34)
-			a.selectOption(c, &a.status, []string{"All statuses", "Recording", "Live", "Offline", "Recording paused", "Monitoring paused", "Needs attention", "Setup needed", "Waiting", "Finalizing"}).Width(160).Height(34).Label(a.tr("Filter status"))
+			a.selectOption(c, &a.status, []string{"All statuses", "Recording", "Live", "Offline", "Account inactive", "Recording paused", "Monitoring paused", "Needs attention", "Setup needed", "Waiting", "Finalizing"}).Width(160).Height(34).Label(a.tr("Filter status"))
 			a.selectOption(c, &a.priority, []string{"All priorities", "Normal priority", "Low priority"}).Width(150).Height(34).Label(a.tr("Filter priority"))
 			a.selectOption(c, &a.order, []string{"Last recorded", "Name", "Date added", "Status"}).Width(144).Height(34).Label(a.tr("Sort streamers"))
 		})
@@ -65,21 +65,25 @@ func (a *application) streamers(c *ui.Context) {
 						})
 					})
 				case 1:
-					color := t.TextMuted
+					marker, color := "●  ", t.TextMuted
+					detail := a.tr(r.Error)
 					switch r.Status {
 					case "Recording":
 						color = t.Danger
 					case "Live":
 						color = t.Success
-					case "Monitoring paused":
+					case "Monitoring paused", "Needs attention":
 						color = t.Warning
 					case "Checking", "Starting", "Waiting for host", "Waiting for guest media":
 						color = t.Accent
-					case "Needs attention":
-						color = t.Warning
+					case "Account inactive":
+						marker, color = "⊘  ", ui.Hex("#7544a5")
+						if t.Dark {
+							color = ui.Hex("#c6a4f5")
+						}
+						detail = a.tr("BIGO has hidden this profile (code 407). It may reappear when the streamer signs in again.")
 					}
 					ui.Column(c).Gap(4).Children(func() {
-						detail := a.tr(r.Error)
 						if !r.LiveCheckedAt.IsZero() {
 							if detail != "" {
 								detail += "\n"
@@ -98,7 +102,7 @@ func (a *application) streamers(c *ui.Context) {
 							}
 							detail += "\n" + a.tr("Native-only presence is last confirmed status; it is updated on events, not continuously polled.")
 						}
-						ui.Text(c, "●  "+a.tr(label)).FontSize(12).TextColor(color).SingleLine().Tooltip(detail)
+						ui.Text(c, marker+a.tr(label)).FontSize(12).TextColor(color).SingleLine().Tooltip(detail)
 						if excluded {
 							ui.Text(c, a.tr("Multi-guest disabled")).FontSize(10).TextColor(t.Warning).SingleLine()
 						} else if audioRoom {

@@ -16,8 +16,15 @@ func (a *application) streamerStartup(c *ui.Context) {
 	}
 	attention := 0
 	attentionStatus := "Needs attention"
+	expectedSubscriptions := checks.Total
 	for _, row := range a.snapshot.Rows {
-		if row.Startup && !row.Streamer.Paused && (row.Status == "Needs attention" || row.Status == "Setup needed") {
+		if !row.Startup || row.Streamer.Paused {
+			continue
+		}
+		if row.InactiveWithoutUID() {
+			expectedSubscriptions--
+		}
+		if row.Status == "Needs attention" || row.Status == "Setup needed" {
 			attention++
 			if row.Status == "Setup needed" {
 				attentionStatus = row.Status
@@ -26,14 +33,14 @@ func (a *application) streamerStartup(c *ui.Context) {
 	}
 	// Readiness ends this launch's progress permanently. Added or resumed
 	// monitors and later listener reconnects use their existing indicators.
-	if !a.startupReadyUntil.IsZero() && !c.Now().Before(a.startupReadyUntil) {
+	if expectedSubscriptions == 0 || !a.startupReadyUntil.IsZero() && !c.Now().Before(a.startupReadyUntil) {
 		a.startupProgressShown = false
 		return
 	}
 	checking := a.startupReadyUntil.IsZero() && checks.Completed < checks.Total
-	finishing := a.startupReadyUntil.IsZero() && !checking && attention == 0 &&
-		(!listener.Connected || listener.ReadyTargets < checks.Total) && (listener.State == "connecting" || listener.State == "idle")
-	warning := a.startupReadyUntil.IsZero() && !checking && !finishing && (attention > 0 || !listener.Connected || listener.ReadyTargets < checks.Total)
+	waiting := !listener.Connected || listener.ReadyTargets < expectedSubscriptions
+	finishing := a.startupReadyUntil.IsZero() && !checking && attention == 0 && waiting && (listener.State == "connecting" || listener.State == "idle")
+	warning := a.startupReadyUntil.IsZero() && !checking && !finishing && (attention > 0 || waiting)
 	t := c.Theme()
 	title, detail, color := a.tr("Checking streamers…"), a.tr("Initial checks run one at a time."), t.Accent
 	if listener.Connected {

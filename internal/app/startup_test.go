@@ -230,3 +230,25 @@ func TestAddedStreamersDoNotShowStartupProgress(t *testing.T) {
 		t.Fatal("adding the first streamer showed launch progress")
 	}
 }
+
+func TestInactiveProfileWithoutUIDDoesNotBlockStartup(t *testing.T) {
+	a := startupFixture(t)
+	tt := ui.NewTester(a.view, 1050, 650)
+	a.snapshot.InitialChecks.Completed = 120
+	a.snapshot.Rows[100].Status = "Account inactive"
+	a.snapshot.Listener.ReadyTargets, a.snapshot.Listener.TotalTargets = 119, 119
+	tt.Frame()
+	if !tt.HasText("Monitoring ready") || tt.HasText("needs attention") {
+		t.Fatal("inactive profile blocked other subscriptions", tt.Texts())
+	}
+
+	a = startupFixture(t)
+	a.snapshot.Rows = a.snapshot.Rows[:1]
+	a.snapshot.Rows[0].Status = "Account inactive"
+	a.snapshot.InitialChecks = monitor.CheckProgress{Completed: 1, Total: 1}
+	a.snapshot.Listener = bigolistener.RuntimeStatus{State: "idle"}
+	tt = ui.NewTester(a.view, 1050, 650)
+	if _, ok := tt.Find("Monitoring startup"); ok {
+		t.Fatal("startup waited for a subscription without a UID")
+	}
+}
