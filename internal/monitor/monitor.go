@@ -82,6 +82,7 @@ type item struct {
 	initial           bool
 	pending           bool
 	inactive          bool
+	recoveryCheck     time.Time
 	retryUntil        time.Time
 	lastSignal        time.Time
 	signalVersion     uint64
@@ -373,6 +374,7 @@ func (e *Engine) SaveConfig(c state.Config) error {
 		}
 		it.initial = false
 		it.bootstrapFailures = 0
+		it.recoveryCheck = time.Time{}
 		it.retryUntil = time.Time{}
 		it.pending = false
 		it.row.NextCheck = time.Now()
@@ -438,6 +440,7 @@ func applyPause(it *item, after state.Streamer) {
 	it.row.Streamer.RecordingPaused = after.RecordingPaused
 	it.initial = false
 	it.pending = false
+	it.recoveryCheck = time.Time{}
 	it.bootstrapFailures = 0
 	it.retryUntil = time.Time{}
 	it.row.Error = ""
@@ -530,7 +533,7 @@ func (e *Engine) snapshot(previous *Snapshot) (Snapshot, bool) {
 	s := Snapshot{Listener: e.listenerStatus()}
 	unresolvedInactive := 0
 	for _, it := range e.items {
-		it.syncInactiveCheck(cfg, s.Listener)
+		it.syncNativeCheck(cfg, s.Listener)
 		if it.row.Startup && !it.row.Streamer.Paused {
 			s.InitialChecks.Total++
 			if !it.row.LastCheck.IsZero() {
@@ -711,7 +714,7 @@ func (e *Engine) reconcile() {
 			it.row.Status = "Setup needed"
 			it.row.NextCheck = time.Time{}
 		}
-		it.syncInactiveCheck(cfg, listener)
+		it.syncNativeCheck(cfg, listener)
 		if !it.eligible(cfg) && it.handle == nil {
 			it.row.NextCheck = time.Time{}
 		}
@@ -780,10 +783,10 @@ func (e *Engine) next() string {
 		if it.row.Streamer.Paused || it.handle != nil {
 			continue
 		}
-		if it.solo != nil && it.solo.status == bigo.SoloAway && !it.pending && !it.solo.gap {
+		if it.solo != nil && it.solo.status == bigo.SoloAway && !it.pending && it.recoveryCheck.IsZero() && !it.solo.gap {
 			continue
 		}
-		it.syncInactiveCheck(cfg, listener)
+		it.syncNativeCheck(cfg, listener)
 		if !it.eligible(cfg) {
 			continue
 		}
@@ -802,13 +805,19 @@ func (e *Engine) next() string {
 }
 
 func (it *item) eligible(c state.Config) bool {
-	return !it.initial || it.pending || !c.NativeListening || c.PollingBackup ||
+	return !it.initial || it.pending || !it.recoveryCheck.IsZero() || !c.NativeListening || c.PollingBackup ||
 		it.inactive && !it.row.NextCheck.IsZero()
 }
 
-// Subscription setup runs independently of presence checks. Anchor the
-// fallback to the last check so reconnects cannot postpone it indefinitely.
-func (it *item) syncInactiveCheck(cfg state.Config, listener bigolistener.RuntimeStatus) {
+// Subscription setup runs independently of presence checks. Keep a recovery
+// queued even if an older check finishes after the subscription succeeds.
+func (it *item) syncNativeCheck(cfg state.Config, listener bigolistener.RuntimeStatus) {
+	if !it.recoveryCheck.IsZero() {
+		it.row.NextCheck = it.recoveryCheck
+		return
+	}
+	// Anchor the inactive fallback to the last check so reconnects cannot
+	// postpone it indefinitely.
 	if !it.inactive || !cfg.NativeListening || cfg.PollingBackup || !it.initial || it.pending ||
 		it.handle != nil || it.row.Streamer.Paused || it.row.Status == "Setup needed" {
 		return
@@ -831,13 +840,29 @@ func (e *Engine) listen(ctx context.Context, id string, ch <-chan bigolistener.N
 			}
 			e.mu.Lock()
 			it := e.items[id]
-			// Generic notifications fan out to every subscription. Only a
-			// notification for this account should bypass its inactive delay.
-			if it != nil && !n.Attributed && it.row.Status == "Account inactive" && time.Since(it.row.LastCheck) < inactiveCheckInterval {
+			if ctx.Err() != nil || it == nil || it.row.Streamer.Paused {
 				e.mu.Unlock()
 				continue
 			}
-			if it != nil && (it.handle == nil || it.solo != nil || it.row.Streamer.RecordingPaused) && !it.row.Streamer.Paused &&
+			if n.SubscriptionRecovered {
+				if it.handle == nil && it.recordCancel == nil {
+					it.recoveryCheck = time.Now()
+					it.row.NextCheck = it.recoveryCheck
+					e.log.Write("INFO", id, "BIGO confirmed the previously rejected subscription. Checking whether the streamer is already live.")
+				}
+				if !n.Attributed {
+					e.mu.Unlock()
+					e.wakeUp()
+					continue
+				}
+			}
+			// Generic notifications fan out to every subscription. Only a
+			// notification for this account should bypass its inactive delay.
+			if !n.Attributed && it.row.Status == "Account inactive" && time.Since(it.row.LastCheck) < inactiveCheckInterval {
+				e.mu.Unlock()
+				continue
+			}
+			if (it.handle == nil || it.solo != nil || it.row.Streamer.RecordingPaused) &&
 				(it.solo != nil || time.Since(it.lastSignal) > 30*time.Second || n.Attributed && time.Since(it.lastAttributed) > 30*time.Second) {
 				it.lastSignal = time.Now()
 				it.signalVersion++
@@ -880,6 +905,7 @@ func (e *Engine) check(id string) {
 		return
 	}
 	wasInactive := it.row.Status == "Account inactive"
+	it.recoveryCheck = time.Time{}
 	it.row.Status = "Checking"
 	needsUID := it.row.Streamer.UID == 0
 	bootstrap := !it.initial
@@ -989,7 +1015,7 @@ func (e *Engine) check(id string) {
 	}
 	if inactive {
 		it.markInactive(cfg, signalAtStart)
-		it.syncInactiveCheck(cfg, e.listenerStatus())
+		it.syncNativeCheck(cfg, e.listenerStatus())
 		if !wasInactive {
 			e.log.Write("INFO", id, "Account inactive (BIGO presence code 407).")
 		}
@@ -1025,7 +1051,7 @@ func (e *Engine) check(id string) {
 		if it.pending {
 			it.row.NextCheck = time.Now().Add(15 * time.Second)
 		}
-		it.syncInactiveCheck(cfg, e.listenerStatus())
+		it.syncNativeCheck(cfg, e.listenerStatus())
 		if previousError != it.row.Error {
 			e.log.WriteError("WARN", id, it.row.Error+". "+retryMessage(cfg, it), err)
 		}
@@ -1137,6 +1163,7 @@ func (e *Engine) check(id string) {
 		it.stopSolo()
 	}
 	it.handle = h
+	it.recoveryCheck = time.Time{}
 	it.recordNotified = false
 	var broadcast state.Broadcast
 	if source, ok := h.(interface{ Broadcast() state.Broadcast }); ok {

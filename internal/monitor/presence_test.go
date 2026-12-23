@@ -192,25 +192,34 @@ func TestInactiveScheduleTracksConfirmationForThisUID(t *testing.T) {
 		{confirmed, time.Time{}},
 		{other, due},
 	} {
-		it.syncInactiveCheck(cfg, step.listener)
+		it.syncNativeCheck(cfg, step.listener)
 		if !it.row.NextCheck.Equal(step.want) || it.eligible(cfg) != !step.want.IsZero() {
 			t.Fatalf("listener %s scheduled %v, want %v", step.listener.State, it.row.NextCheck, step.want)
 		}
 	}
 	it.pending, it.row.NextCheck = true, checked
-	it.syncInactiveCheck(cfg, confirmed)
+	it.syncNativeCheck(cfg, confirmed)
 	if !it.eligible(cfg) || !it.row.NextCheck.Equal(checked) {
 		t.Fatal("confirmation suppressed an incoming signal")
 	}
 	cfg.PollingBackup = true
 	it.pending, it.row.NextCheck = false, due
-	it.syncInactiveCheck(cfg, confirmed)
+	it.syncNativeCheck(cfg, confirmed)
 	if !it.eligible(cfg) || !it.row.NextCheck.Equal(due) {
 		t.Fatal("confirmation suppressed explicit backup polling")
 	}
 }
 
-func TestInactiveNativeAccountWakesOnIdentifiedNotification(t *testing.T) {
+func TestInactiveNativeAccountWakesOnTargetedNotification(t *testing.T) {
+	t.Run("live alert", func(t *testing.T) {
+		testInactiveWake(t, bigolistener.Notification{Attributed: true})
+	})
+	t.Run("subscription recovery", func(t *testing.T) {
+		testInactiveWake(t, bigolistener.Notification{SubscriptionRecovered: true})
+	})
+}
+
+func testInactiveWake(t *testing.T, notification bigolistener.Notification) {
 	store, log := fixture(t, true, false)
 	cfg := store.Config()
 	cfg.Cookie = "synthetic-cookie"
@@ -239,13 +248,7 @@ func TestInactiveNativeAccountWakesOnIdentifiedNotification(t *testing.T) {
 	if row.Status != "Account inactive" || row.NextCheck.Sub(row.LastCheck) != time.Hour || e.next() != "" || row.Streamer.UID != 123 {
 		t.Fatal("an unconfirmed native subscription needs an hourly check", row)
 	}
-	notify := func(attributed bool) {
-		ch := make(chan bigolistener.Notification, 1)
-		ch <- bigolistener.Notification{Attributed: attributed}
-		close(ch)
-		e.listen(e.ctx, "test", ch)
-	}
-	notify(false)
+	deliverNotification(e, bigolistener.Notification{})
 	e.mu.Lock()
 	it := e.items["test"]
 	listening, pending := it.subUID == 123 && it.unsubscribe != nil, it.pending
@@ -253,10 +256,16 @@ func TestInactiveNativeAccountWakesOnIdentifiedNotification(t *testing.T) {
 	if !listening || pending || checks.Load() != 1 {
 		t.Fatal("missing subscription or generic notice bypassed the inactive delay")
 	}
-	notify(true)
+	deliverNotification(e, notification)
 	waitFor(t, func() bool { return e.Snapshot().Recording == 1 })
 	if checks.Load() != 2 || starts.Load() != 1 {
 		t.Fatal("reactivation did not start exactly one recording")
+	}
+	deliverNotification(e, bigolistener.Notification{SubscriptionRecovered: true})
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !it.recoveryCheck.IsZero() || !it.row.NextCheck.IsZero() {
+		t.Fatal("queued a check while already recording")
 	}
 }
 

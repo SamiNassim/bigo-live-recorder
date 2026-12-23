@@ -223,7 +223,10 @@ accounts at every startup along with other monitored streamers.
 
 **Listening** in the **Next check** column means the listener is connected
 and BIGO has confirmed both the follow and live notifications for that
-streamer. To check again manually, pause and resume monitoring.
+streamer. If BIGO rejects a subscription and later accepts it, the app
+checks that streamer once for a broadcast that may have started in the
+meantime. If they’re already live, recording starts according to your
+recording settings. To check again manually, pause and resume monitoring.
 
 ## Pause and resume
 

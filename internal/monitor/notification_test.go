@@ -60,12 +60,88 @@ func (c *interruptedCheckClient) Check(ctx context.Context, _ string) (bigo.Stre
 	}
 }
 
-func TestIdentifiedAlertDuringFallbackCheckIsNotClearedByOldResponse(t *testing.T) {
-	t.Run("offline", func(t *testing.T) { testAlertDuringCheck(t, nil) })
-	t.Run("inactive", func(t *testing.T) { testAlertDuringCheck(t, bigo.ErrAccountInactive) })
+func deliverNotification(e *Engine, n bigolistener.Notification) {
+	ch := make(chan bigolistener.Notification, 1)
+	ch <- n
+	close(ch)
+	e.listen(e.ctx, "test", ch)
 }
 
-func testAlertDuringCheck(t *testing.T, checkErr error) {
+func TestSubscriptionRecoveryChecksOnceWithoutAffectingLiveAlerts(t *testing.T) {
+	store, log := fixture(t, true, false)
+	cfg := store.Config()
+	cfg.Cookie = "synthetic-cookie"
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeClient{offline: true}
+	e := &Engine{ctx: t.Context(), store: store, log: log, client: client, items: make(map[string]*item)}
+	e.reconcile()
+	e.check("test")
+	e.reconcile()
+	it := e.items["test"]
+	deliverNotification(e, bigolistener.Notification{SubscriptionRecovered: true})
+	e.reconcile()
+	if e.next() != "test" || it.pending || !it.retryUntil.IsZero() || !it.lastSignal.IsZero() {
+		t.Fatal("expected a single check independent of live alert retries and cooldowns")
+	}
+	e.check("test")
+	e.reconcile()
+	if client.calls.Load() != 2 || it.row.Status != "Offline" || e.next() != "" || !it.row.NextCheck.IsZero() {
+		t.Fatal("recovery left an offline streamer polling", it.row)
+	}
+	deliverNotification(e, bigolistener.Notification{Attributed: true})
+	if e.next() != "test" || !it.pending {
+		t.Fatal("recovery suppressed a subsequent live alert")
+	}
+}
+
+func TestSubscriptionRecoveryRespectsPauses(t *testing.T) {
+	store, log := fixture(t, true, false)
+	cfg := store.Config()
+	cfg.Cookie = "synthetic-cookie"
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeClient{offline: true}
+	e := &Engine{ctx: t.Context(), store: store, log: log, client: client, items: make(map[string]*item)}
+	e.reconcile()
+	it := e.items["test"]
+	recovered := bigolistener.Notification{SubscriptionRecovered: true}
+	if err := e.SetRecordingPaused("test", true); err != nil {
+		t.Fatal(err)
+	}
+	e.check("test")
+	e.reconcile()
+	client.offline = false
+	deliverNotification(e, recovered)
+	if e.next() != "test" {
+		t.Fatal("paused recording should still check presence")
+	}
+	e.check("test")
+	if client.presenceCalls.Load() != 2 || client.calls.Load() != 0 || it.row.Status != "Live" || e.next() != "" {
+		t.Fatal("expected a presence-only check", it.row)
+	}
+	if err := e.SetMonitoringPaused("test", true); err != nil {
+		t.Fatal(err)
+	}
+	deliverNotification(e, recovered)
+	if !it.recoveryCheck.IsZero() {
+		t.Fatal("queued a check while monitoring was paused")
+	}
+}
+
+func TestNotificationDuringFallbackCheckIsNotClearedByOldResponse(t *testing.T) {
+	for name, n := range map[string]bigolistener.Notification{
+		"identified": {Attributed: true},
+		"recovered":  {SubscriptionRecovered: true},
+	} {
+		t.Run(name+"/offline", func(t *testing.T) { testAlertDuringCheck(t, n, nil) })
+		t.Run(name+"/inactive", func(t *testing.T) { testAlertDuringCheck(t, n, bigo.ErrAccountInactive) })
+	}
+}
+
+func testAlertDuringCheck(t *testing.T, n bigolistener.Notification, checkErr error) {
 	store, log := fixture(t, true, false)
 	cfg := store.Config()
 	cfg.Cookie = "fixture-cookie"
@@ -89,10 +165,13 @@ func testAlertDuringCheck(t *testing.T, checkErr error) {
 	e.mu.Lock()
 	previousSignalTime := e.items["test"].lastSignal
 	e.mu.Unlock()
-	events <- bigolistener.Notification{Attributed: true}
+	events <- n
 	waitFor(t, func() bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		if n.SubscriptionRecovered {
+			return !e.items["test"].recoveryCheck.IsZero()
+		}
 		return !e.items["test"].lastAttributed.IsZero()
 	})
 	// Windows can deliver both accepted signals in one clock tick. Force that
@@ -103,6 +182,6 @@ func testAlertDuringCheck(t *testing.T, checkErr error) {
 	close(client.finish)
 	waitFor(t, func() bool { return e.Snapshot().Recording == 1 })
 	if client.calls.Load() != 3 {
-		t.Fatal("new identified alert did not resolve playback exactly once", client.calls.Load())
+		t.Fatal("new notification did not resolve playback exactly once", client.calls.Load())
 	}
 }

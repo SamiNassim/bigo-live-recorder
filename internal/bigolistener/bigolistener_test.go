@@ -432,9 +432,9 @@ func TestHubIsolatesRejectedTargetAndRetainsConfirmedSetup(t *testing.T) {
 
 func TestSubscriptionRequiresBothAcknowledgementsAndCurrentTarget(t *testing.T) {
 	h := &Hub{ctx: t.Context(), enabled: true, usable: true, configKey: "synthetic", watchers: make(map[uint64]*watcher)}
-	_, _, _ = h.Subscribe("follow-denied", 111)
-	_, _, _ = h.Subscribe("notice-denied", 222)
-	_, off, _ := h.Subscribe("accepted", 333)
+	follow, _, _ := h.Subscribe("follow-denied", 111)
+	notice, _, _ := h.Subscribe("notice-denied", 222)
+	accepted, off, _ := h.Subscribe("accepted", 333)
 	snapshot, _ := h.snapshot()
 	client := &fakeHubClient{
 		rejectFollow: map[uint32]error{111: errProtocolRejected},
@@ -454,10 +454,22 @@ func TestSubscriptionRequiresBothAcknowledgementsAndCurrentTarget(t *testing.T) 
 	if first.ReadyTargets != 1 || first.Confirmed(111) || first.Confirmed(222) || !first.Confirmed(333) {
 		t.Fatal("only the fully acknowledged target should be ready", first)
 	}
-	delete(rejected, 222)
+	if len(follow)+len(notice)+len(accepted) != 0 {
+		t.Fatal("initial setup triggered an extra check")
+	}
+	due := rejected[222]
+	due.retryAt = time.Time{}
+	rejected[222] = due
 	delete(client.rejectNotice, 222)
 	if updated := setup(); !updated.Confirmed(222) || updated.Confirmed(111) || first.Confirmed(222) {
 		t.Fatal("retry did not update only the recovered target", updated)
+	}
+	if len(notice) != 1 || <-notice != (Notification{SubscriptionRecovered: true}) {
+		t.Fatal("expected a recovery check for the accepted retry")
+	}
+	setup()
+	if len(follow)+len(notice)+len(accepted) != 0 {
+		t.Fatal("unrelated or already confirmed target received a recovery check")
 	}
 	off()
 	h.setConnectedStatus(snapshot, subscribed)
@@ -468,6 +480,35 @@ func TestSubscriptionRequiresBothAcknowledgementsAndCurrentTarget(t *testing.T) 
 	h.setConnectedStatus(snapshot, subscribed)
 	if h.Status().Confirmed(222) {
 		t.Fatal("disabled listener retained a subscription")
+	}
+}
+
+func TestFollowRecoveryPreservesBufferedLiveAlert(t *testing.T) {
+	h := &Hub{watchers: make(map[uint64]*watcher)}
+	events, _, _ := h.Subscribe("target", 111)
+	targets := []target{{uid: 111, publicID: "target"}}
+	followed, subscribed := map[uint32]bool{}, map[uint32]bool{}
+	rejected := map[uint32]targetRejection{111: {err: errProtocolRejected}}
+	client := &fakeHubClient{rejectNotice: map[uint32]error{111: errProtocolRejected}}
+	setup := func() {
+		t.Helper()
+		if _, err := h.setupTargets(t.Context(), client, targets, followed, subscribed, rejected); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setup()
+	if !followed[111] || subscribed[111] || len(events) != 0 {
+		t.Fatal("the follow alone must not trigger recovery")
+	}
+	h.dispatch(noticeIdentity{uid: 111})
+	due := rejected[111]
+	due.retryAt = time.Time{}
+	rejected[111] = due
+	delete(client.rejectNotice, 111)
+	setup()
+	h.dispatch(noticeIdentity{})
+	if len(events) != 1 || <-events != (Notification{Attributed: true, SubscriptionRecovered: true}) {
+		t.Fatal("coalescing lost a live alert or subscription recovery")
 	}
 }
 

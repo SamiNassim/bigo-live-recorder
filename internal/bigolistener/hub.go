@@ -38,7 +38,8 @@ type watcher struct {
 // be verified against the monitored accounts but must not be presented as a
 // confirmed live-start notification for each account.
 type Notification struct {
-	Attributed bool
+	Attributed            bool // A live alert identified this streamer.
+	SubscriptionRecovered bool // BIGO accepted a previously rejected subscription.
 }
 
 type target struct {
@@ -726,10 +727,9 @@ func (h *Hub) setupTargets(
 ) (int, error) {
 	readyTargetCount := 0
 	for _, target := range targets {
-		if rejection, exists := rejected[target.uid]; exists {
-			if time.Now().Before(rejection.retryAt) {
-				continue
-			}
+		rejection, retry := rejected[target.uid]
+		if retry && time.Now().Before(rejection.retryAt) {
+			continue
 		}
 		if !followed[target.uid] {
 			if err := client.addFollow(ctx, target.uid); err != nil {
@@ -751,7 +751,15 @@ func (h *Hub) setupTargets(
 			}
 			subscribed[target.uid] = true
 		}
-		delete(rejected, target.uid)
+		if retry {
+			// A broadcast could have started while either step was rejected.
+			delete(rejected, target.uid)
+			h.mu.Lock()
+			if ctx.Err() == nil {
+				h.notifyLocked(noticeIdentity{uid: target.uid}, Notification{SubscriptionRecovered: true})
+			}
+			h.mu.Unlock()
+		}
 		readyTargetCount++
 	}
 	return readyTargetCount, nil
@@ -817,6 +825,10 @@ func (h *Hub) reportConnectionError(err error) {
 func (h *Hub) dispatch(identity noticeIdentity) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.notifyLocked(identity, Notification{Attributed: identity.known()})
+}
+
+func (h *Hub) notifyLocked(identity noticeIdentity, notification Notification) {
 	for _, w := range h.watchers {
 		if identity.uid != 0 && w.targetUID != identity.uid {
 			continue
@@ -824,22 +836,15 @@ func (h *Hub) dispatch(identity noticeIdentity) {
 		if identity.uid == 0 && identity.publicID != "" && w.publicID != identity.publicID {
 			continue
 		}
-		notification := Notification{Attributed: identity.known()}
+		// One buffered wakeup can carry both a live alert and a recovery.
+		// Only the hub writes to the single-slot channel, under h.mu.
+		merged := notification
 		select {
-		case w.events <- notification:
+		case queued := <-w.events:
+			merged.Attributed = merged.Attributed || queued.Attributed
+			merged.SubscriptionRecovered = merged.SubscriptionRecovered || queued.SubscriptionRecovered
 		default:
-			if notification.Attributed {
-				// An identified alert takes precedence over a generic fallback
-				// still waiting for the monitor to consume its buffered signal.
-				select {
-				case <-w.events:
-				default:
-				}
-				select {
-				case w.events <- notification:
-				default:
-				}
-			}
 		}
+		w.events <- merged
 	}
 }
