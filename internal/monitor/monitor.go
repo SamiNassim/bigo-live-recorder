@@ -81,6 +81,7 @@ type item struct {
 	returnTime        time.Time
 	returnRoom        string
 	endedRoom         string
+	sameRoomAfter     time.Time
 	handle            activeRecording
 	recordCancel      context.CancelFunc
 	unsubscribe       func()
@@ -837,6 +838,7 @@ func (e *Engine) check(id string) {
 	bootstrap := !it.initial
 	presenceOnly := it.row.Streamer.RecordingPaused
 	target := it.row.Streamer
+	checkStarted := time.Now()
 	signalAtStart := it.signalVersion
 	watchAtStart := it.solo
 	returnRoom, returnTime := it.returnRoom, it.returnTime
@@ -967,11 +969,11 @@ func (e *Engine) check(id string) {
 		}
 		return
 	}
-	if it.resolveSolo(stream, signalAtStart) {
-		return
-	}
 	it.row.Error = ""
 	it.bootstrapFailures = 0
+	if e.resolveSolo(it, stream, signalAtStart, checkStarted) {
+		return
+	}
 	it.row.RoomKind = stream.RoomKind
 	if stream.Alive != 1 {
 		it.row.RoomKind = bigo.RoomUnknown
@@ -1085,7 +1087,6 @@ func (e *Engine) check(id string) {
 	}
 	it.pausedRoom = ""
 	it.config = cfg
-	it.endedRoom = ""
 	if it.solo != nil && it.signalVersion != signalAtStart {
 		it.solo.signal = true
 		it.solo.verify = true
@@ -1152,6 +1153,9 @@ func (e *Engine) completed(it *item) {
 			for i := range d.Broadcasts {
 				if d.Broadcasts[i].ID == it.broadcastID {
 					d.Broadcasts[i].EndedAt = r.EndedAt
+					if it.solo != nil && it.solo.status == bigo.SoloEnded {
+						d.Broadcasts[i].RoomEnded = true
+					}
 					break
 				}
 			}

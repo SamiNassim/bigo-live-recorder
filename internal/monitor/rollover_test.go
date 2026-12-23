@@ -149,3 +149,62 @@ func TestTimedSplitsKeepOneBroadcastClockAndHistory(t *testing.T) {
 		t.Fatal("new room reused the previous broadcast", options.Broadcast, err)
 	}
 }
+
+func TestSoloEndSeparatesSplitGroupsWhenRoomIDIsReused(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		store, log := fixture(t, true, false)
+		cfg := store.Config()
+		cfg.SplitBytes = state.BytesPerMB
+		cfg.FolderPerSplitRecording = true
+		streamer := store.Data().Streamers[0]
+		source := bigo.Stream{Alive: 1, RoomID: "101"}
+		start := time.Now().Add(-time.Hour)
+		first := recording.NewSegmentedBroadcast(streamer, source, cfg, start)
+		first.StartedAt = start
+		if err := store.Update(func(d *state.Data) error {
+			d.Broadcasts = append(d.Broadcasts, first)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w := &soloWatch{room: source.RoomID, status: bigo.SoloAway, cancel: func() {}}
+		h := &fakeRecording{done: make(chan struct{}), started: start}
+		it := &item{row: Row{Streamer: streamer}, config: cfg, solo: w, handle: h, segmented: true, broadcastID: first.ID}
+		e := &Engine{ctx: t.Context(), store: store, log: log, items: map[string]*item{streamer.ID: it}}
+		if !late {
+			e.soloEvent(streamer.ID, w, bigo.SoloEnded, nil)
+		}
+		h.Stop()
+		e.completed(it)
+		if late {
+			if store.Data().Broadcasts[0].RoomEnded {
+				t.Fatal("closing a file while away ended the split group")
+			}
+			e.soloEvent(streamer.ID, w, bigo.SoloEnded, nil)
+		}
+		// The boundary must survive a restart, independently of monitor state.
+		saved, err := state.Open(store.Directory())
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted := &Engine{store: saved}
+		next, err := restarted.broadcastOptions(t.Context(), streamer, source, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := next.Broadcast
+		if b.ID == first.ID || b.Directory == first.Directory || !b.StartedAt.IsZero() || b.RoomID != source.RoomID {
+			t.Fatal("new live inherited the previous group, folder or clock", b)
+		}
+		if err := saved.Update(func(d *state.Data) error {
+			d.Broadcasts = append(d.Broadcasts, b)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resumed, err := restarted.broadcastOptions(t.Context(), streamer, source, cfg)
+		if err != nil || resumed.Broadcast != b {
+			t.Fatal("recovery did not stay in the new split group", resumed.Broadcast, err)
+		}
+	}
+}

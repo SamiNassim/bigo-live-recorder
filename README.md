@@ -258,6 +258,10 @@ see when it was last verified. Pausing recording does not enable extra polling.
   file, skipping the gap. Normal file splitting still applies. A room-end
   notice lets incoming media finish before closing the file.
   A new live notification is queued even while the old file is finishing.
+  If BIGO reports the same room ID live within 15 seconds of the end notice,
+  the recorder queues a fresh check for the end of that interval. This avoids
+  restarting on stale results. A confirmed offline status clears the delay
+  early. A different room ID can start as soon as the old file closes.
   If the event connection drops, normal recovery applies.
 - Origin repairs missing video packet timestamps before writing MKV files.
   If FFmpeg still stops while the host is away, the recorder keeps the
@@ -334,6 +338,8 @@ whether each broadcast gets its own folder; it is enabled by default. Turn it of
 to save clips directly in the recording folder, or in the streamer's folder when
 **Separate folder for each streamer** is enabled. Folder changes apply to new
 broadcasts; an existing broadcast keeps its saved location.
+After a confirmed solo room end, a new live gets its own split group and
+recording clock even if BIGO reuses the room ID.
 
 Expand the broadcast in **Recordings** to open
 completed clips while the stream is still live. The group shows the full recording

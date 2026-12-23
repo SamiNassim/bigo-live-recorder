@@ -125,6 +125,7 @@ type Broadcast struct {
 	StartedAt       time.Time `json:"started_at"`
 	EndedAt         time.Time `json:"ended_at,omitempty"`
 	Segmented       bool      `json:"segmented,omitempty"`
+	RoomEnded       bool      `json:"room_ended,omitempty"` // A confirmed solo end, distinct from closing a file.
 	Notified        bool      `json:"notified,omitempty"`
 	Files           int       `json:"files"`
 	Bytes           int64     `json:"bytes"`

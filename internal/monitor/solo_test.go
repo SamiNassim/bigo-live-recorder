@@ -2,7 +2,9 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,13 +16,19 @@ import (
 
 type soloFixture struct {
 	fakeClient
-	nextRoom atomic.Bool
-	started  chan *fakeRecording
-	events   chan bigolistener.Notification
+	confirmedOffline atomic.Bool
+	nextRoom         atomic.Bool
+	started          chan *fakeRecording
+	events           chan bigolistener.Notification
 }
 
 func (f *soloFixture) Check(ctx context.Context, id string) (bigo.Stream, error) {
 	stream, err := f.fakeClient.Check(ctx, id)
+	if f.confirmedOffline.Load() {
+		var offline bigo.Stream
+		err := json.Unmarshal([]byte(`{"uid":123,"alive":0}`), &offline)
+		return offline, err
+	}
 	stream.RoomID = "101"
 	if f.nextRoom.Load() {
 		stream.RoomID = "102"
@@ -174,6 +182,101 @@ func TestSoloEndWithoutSignalGoesIdle(t *testing.T) {
 		if next := e.Snapshot().Rows[0].NextCheck; backup != next.After(time.Now()) {
 			t.Fatalf("incorrect backup schedule: backup=%v next=%v", backup, next)
 		}
+	}
+}
+
+func TestSoloReusedRoomAfterEnd(t *testing.T) {
+	for _, mode := range []string{"notification", "backup", "resume"} {
+		t.Run(mode, func(t *testing.T) {
+			e, f, h, w := startSoloFixture(t, mode == "backup")
+			e.soloEvent("test", w, bigo.SoloEnded, nil)
+			e.mu.Lock()
+			// The last media can keep arriving longer than the stale result window.
+			w.endedAt = time.Now().Add(-time.Minute)
+			e.mu.Unlock()
+			h.Stop()
+			e.wakeUp()
+			waitFor(t, func() bool { return e.Snapshot().Rows[0].Status == "Offline" })
+			switch mode {
+			case "notification":
+				f.events <- bigolistener.Notification{Attributed: true}
+			case "backup":
+				e.mu.Lock()
+				e.items["test"].row.NextCheck = time.Now()
+				e.mu.Unlock()
+				e.wakeUp()
+			case "resume":
+				if err := e.SetMonitoringPaused("test", true); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.SetMonitoringPaused("test", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitFor(t, func() bool { return e.Snapshot().Rows[0].Path == "/test/101.mkv" })
+			if f.calls.Load() != 2 || e.next() != "" {
+				t.Fatal("expected a single new check followed by uninterrupted capture")
+			}
+		})
+	}
+}
+
+func TestSoloImmediateSameRoomResultGetsOneFreshCheck(t *testing.T) {
+	for _, identified := range []bool{false, true} {
+		e, f, h, w := startSoloFixture(t, false)
+		f.events <- bigolistener.Notification{Attributed: identified}
+		waitFor(t, func() bool { e.mu.Lock(); defer e.mu.Unlock(); return w.signal })
+		e.soloEvent("test", w, bigo.SoloEnded, nil)
+		if e.next() != "" || f.calls.Load() != 1 {
+			t.Fatal("checked while the previous recording was still open")
+		}
+		h.Stop()
+		e.wakeUp()
+		waitFor(t, func() bool {
+			return f.calls.Load() == 2 && e.Snapshot().Rows[0].Status == "Offline"
+		})
+		if next := e.Snapshot().Rows[0].NextCheck; !next.Equal(w.endedAt.Add(soloRestartDelay)) || e.next() != "" {
+			t.Fatal("stale live result was not deferred until the end of the guard", next)
+		}
+		var logged bool
+		for _, entry := range e.log.Entries() {
+			if entry.Streamer == "test" && strings.Contains(entry.Message, "stale playback") {
+				logged = true
+			}
+		}
+		if !logged {
+			t.Fatal("missing diagnostic for deferred live result")
+		}
+		e.mu.Lock()
+		it := e.items["test"]
+		it.sameRoomAfter = time.Now()
+		it.row.NextCheck = it.sameRoomAfter
+		e.mu.Unlock()
+		e.wakeUp()
+		waitFor(t, func() bool { return e.Snapshot().Recording == 1 })
+		if f.calls.Load() != 3 || e.next() != "" {
+			t.Fatal("missed or duplicated the fresh check")
+		}
+	}
+}
+
+func TestSoloConfirmedOfflineAllowsImmediateRoomReuse(t *testing.T) {
+	e, f, h, w := startSoloFixture(t, true)
+	e.soloEvent("test", w, bigo.SoloEnded, nil)
+	h.Stop()
+	e.wakeUp()
+	waitFor(t, func() bool { return e.Snapshot().Rows[0].Status == "Offline" })
+	f.confirmedOffline.Store(true)
+	e.mu.Lock()
+	e.items["test"].row.NextCheck = time.Now()
+	e.mu.Unlock()
+	e.wakeUp()
+	waitFor(t, func() bool { return f.calls.Load() == 2 && e.Snapshot().Rows[0].Status == "Offline" })
+	f.confirmedOffline.Store(false)
+	f.events <- bigolistener.Notification{Attributed: true}
+	waitFor(t, func() bool { return e.Snapshot().Recording == 1 })
+	if f.calls.Load() != 3 {
+		t.Fatal("unexpected checks after an explicit offline result")
 	}
 }
 

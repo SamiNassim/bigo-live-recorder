@@ -7,11 +7,15 @@ import (
 
 	"bigo-live-recorder/internal/bigo"
 	"bigo-live-recorder/internal/network"
+	"bigo-live-recorder/internal/state"
 )
 
 type soloRoomClient interface {
 	WatchSoloRoom(context.Context, bigo.Stream, func(bigo.SoloStatus), func(error)) error
 }
+
+// Allow one normal restart retry interval for stale directory results.
+const soloRestartDelay = 15 * time.Second
 
 // A subscription belongs to a broadcast, not an output file. All fields are
 // protected by Engine.mu. Pointer identity rejects late callbacks after reuse.
@@ -20,6 +24,7 @@ type soloWatch struct {
 	status     bigo.SoloStatus
 	returned   bool
 	returnedAt time.Time
+	endedAt    time.Time
 	identified bool
 	signal     bool // A new-live notification may precede the old room end.
 	gap        bool // A visitor disconnect may have hidden a return notice.
@@ -165,6 +170,7 @@ func (e *Engine) soloEvent(id string, w *soloWatch, status bigo.SoloStatus, gap 
 		e.log.Write("INFO", id, "Host away. Keeping incoming media and watching for the host to return.")
 		return
 	case bigo.SoloEnded:
+		w.endedAt = time.Now()
 		e.log.Write("INFO", id, "Solo room ended. Keeping any remaining media until the stream stops.")
 		it.lastSignal, it.lastAttributed = time.Time{}, time.Time{}
 	case bigo.SoloLive:
@@ -176,6 +182,14 @@ func (e *Engine) soloEvent(id string, w *soloWatch, status bigo.SoloStatus, gap 
 	// Never interrupt or check a working capture. completed consumes the latest
 	// state, including events that arrived while FFmpeg was finalizing.
 	if it.handle == nil && it.recordCancel == nil {
+		// The file may already have closed while waiting for the host.
+		if status == bigo.SoloEnded && it.config.SplitEnabled() {
+			e.persistHistory(func(d *state.Data) {
+				if b := latestSplit(d.Broadcasts, id, w.room); b != nil {
+					b.RoomEnded = true
+				}
+			})
+		}
 		if status == bigo.SoloLive {
 			e.log.Write("INFO", id, "No open Origin capture at host return. Queuing a playback check.")
 		}
@@ -212,6 +226,8 @@ func (it *item) finishSolo() {
 	it.stopSolo()
 	if w.status == bigo.SoloEnded {
 		it.endedRoom = w.room
+		// Time spent receiving the last media already counts toward this delay.
+		it.sameRoomAfter = w.endedAt.Add(soloRestartDelay)
 		if w.signal {
 			it.pending = true
 			it.identifiedSignal = w.identified
@@ -231,7 +247,7 @@ func (it *item) finishSolo() {
 
 // resolveSolo runs only between recordings. A live signal can arrive before
 // the old room closes or before the new room appears in playback results.
-func (it *item) resolveSolo(stream bigo.Stream, signalAtStart uint64) bool {
+func (e *Engine) resolveSolo(it *item, stream bigo.Stream, signalAtStart uint64, checkStarted time.Time) bool {
 	if w := it.solo; w != nil && w.status == bigo.SoloAway {
 		if stream.Alive == 1 && stream.RoomID != "" && stream.RoomID != w.room {
 			it.stopSolo()
@@ -245,12 +261,35 @@ func (it *item) resolveSolo(stream bigo.Stream, signalAtStart uint64) bool {
 		it.resolveRestart(signalAtStart)
 		return true
 	}
-	if it.endedRoom == "" || stream.Alive == 1 && stream.RoomID != it.endedRoom {
+	if it.endedRoom == "" {
 		return false
+	}
+	if stream.Alive == 1 {
+		if stream.RoomID != it.endedRoom || !checkStarted.Before(it.sameRoomAfter) {
+			if stream.RoomID == it.endedRoom {
+				e.log.Write("INFO", it.row.Streamer.ID, "BIGO reports the previous solo room live again. Accepting the reused room ID.")
+			}
+			it.endedRoom, it.sameRoomAfter = "", time.Time{}
+			return false
+		}
+		// Even a generic notification may be the only signal for a quick
+		// restart. Recheck once at the original deadline, never extend it.
+		it.pending = true
+		it.row.NextCheck = it.sameRoomAfter
+		if it.signalVersion != signalAtStart {
+			it.row.NextCheck = time.Now()
+		}
+		e.log.Write("INFO", it.row.Streamer.ID, "Live result matches a solo room that just ended. Queued a fresh check to rule out stale playback.")
+	} else {
+		// An explicit offline result separates broadcasts. Keep any bounded
+		// notification retries while waiting for the new live to appear.
+		if stream.Offline() {
+			it.sameRoomAfter = time.Time{}
+		}
+		it.resolveRestart(signalAtStart)
 	}
 	it.row.Live = false
 	it.row.Status = "Offline"
-	it.resolveRestart(signalAtStart)
 	return true
 }
 
@@ -260,7 +299,7 @@ func (it *item) resolveRestart(signalAtStart uint64) {
 	if it.signalVersion != signalAtStart {
 		it.row.NextCheck = time.Now()
 	} else if it.pending && it.identifiedSignal && time.Now().Before(it.retryUntil) {
-		it.row.NextCheck = time.Now().Add(15 * time.Second)
+		it.row.NextCheck = time.Now().Add(soloRestartDelay)
 	} else {
 		it.pending = false
 		it.retryUntil = time.Time{}

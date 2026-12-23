@@ -37,15 +37,31 @@ func (e *Engine) PruneMissingBroadcasts() error {
 	return e.store.RemoveMissingBroadcasts(missing)
 }
 
+// A room ID can span multiple lives. Only the newest split group can resume.
+func latestSplit(groups []state.Broadcast, streamer, room string) *state.Broadcast {
+	if room == "" || room == "0" {
+		return nil
+	}
+	for i := len(groups) - 1; i >= 0; i-- {
+		b := &groups[i]
+		if b.Segmented && b.StreamerID == streamer && b.RoomID == room {
+			return b
+		}
+	}
+	return nil
+}
+
 func (e *Engine) broadcastOptions(ctx context.Context, streamer state.Streamer, source bigo.Stream, cfg state.Config) (recording.Options, error) {
 	options := recording.Options{}
 	if source.RoomKind != bigo.RoomAudioMultiGuest && source.RoomKind != bigo.RoomHybridMultiGuest {
 		if cfg.SplitEnabled() {
-			options.Broadcast = recording.NewSegmentedBroadcast(streamer, source, cfg, time.Now())
-			for _, saved := range e.store.Data().Broadcasts {
-				if saved.ID == options.Broadcast.ID {
-					options.Broadcast = saved
-					break
+			now := time.Now()
+			options.Broadcast = recording.NewSegmentedBroadcast(streamer, source, cfg, now)
+			if saved := latestSplit(e.store.Data().Broadcasts, streamer.ID, source.RoomID); saved != nil {
+				if saved.RoomEnded {
+					options.Broadcast.ID += fmt.Sprintf(":%d", now.UnixNano())
+				} else {
+					options.Broadcast = *saved
 				}
 			}
 		}
