@@ -24,9 +24,6 @@ func (s *nativeMediaSession) canRecoverAudio(err error) bool {
 	if s.video == nil || !errors.As(err, &failed) || failed.conn == nil || failed.conn.video {
 		return false
 	}
-	if s.audioRetried && failed.at.Sub(failed.conn.setupStarted) < 2*nativeAudioRecoveryTimeout {
-		return false // Avoid repeatedly extending the same interruption.
-	}
 	return s.videoRecentlyPlayable(failed.at)
 }
 
@@ -35,29 +32,86 @@ func (s *nativeMediaSession) videoRecentlyPlayable(at time.Time) bool {
 	return elapsed > 0 && at.Sub(s.video.setupStarted.Add(time.Duration(elapsed-1))) <= nativeAudioRecoveryVideoAge
 }
 
-// Keep consuming video through one retry with the existing route and, if
-// needed, one with fresh room details.
-func (c *nativeCapture) recoverAudio(source *Stream, session *nativeMediaSession, order *nativeMediaOrder, cause error) error {
-	session.audioRetried = true
-	started := time.Now()
-	c.recovery.Log("WARN", "Origin audio interrupted. Keeping video open.", "Trying the current room's audio route while continuing to record video.", cause)
-	fresh, err := c.tryAudio(*source, session, order, started, false)
-	if err != nil && c.soloState() == SoloLive && c.recovery.Room != nil && source.RoomID != "" && source.RoomID != "0" &&
-		session.ctx.Err() == nil && session.videoRecentlyPlayable(time.Now()) &&
-		!fault.RequiresAction(err) && !errors.Is(err, errNativeMediaOrderClock) {
-		var failed *nativeTrackFailure
-		if !errors.As(err, &failed) || failed.conn == nil || !failed.conn.video {
-			c.recovery.Log("WARN", "Origin audio retry failed. Refreshing the room.", "Video remains open while obtaining a fresh native audio route.", err)
-			fresh, err = c.tryAudio(*source, session, order, started, true)
-		}
-	}
-	if err == nil {
-		*source = fresh
-	}
-	return err
+// A returning track may begin with cached samples from a previous connection.
+func (o *nativeMediaOrder) alignedAudio(f nativeMediaFrame) bool {
+	delta := int32(f.pts - o.videoPTS)
+	stamp := int64(int32(f.pts-o.base)) * 90
+	return delta >= -nativeAudioRecoveryMaxLagMS && delta <= nativeAudioRecoveryMaxLeadMS &&
+		stamp >= 0 && (o.audioTime.IsZero() || stamp > o.audioPTS) && o.acceptsAudio(stamp, time.Unix(0, f.received))
 }
 
-func (c *nativeCapture) tryAudio(source Stream, session *nativeMediaSession, order *nativeMediaOrder, started time.Time, refresh bool) (Stream, error) {
+// Keep the video socket and clock while the audio track is unavailable.
+// Only the first pair of attempts may refresh the room. Further attempts
+// reuse the media route without polling presence or looking up playback.
+func (c *nativeCapture) recoverAudio(source *Stream, session *nativeMediaSession, order *nativeMediaOrder, cause error) error {
+	started := time.Now()
+	if err := c.drainNativeMedia(session, order, true); err != nil {
+		return err
+	}
+	var failed *nativeTrackFailure
+	rapid := session.audioRetried && errors.As(cause, &failed) && failed.at.Sub(failed.conn.setupStarted) < 2*nativeAudioRecoveryTimeout
+	session.audioRetried = true
+	err := cause
+	if !rapid {
+		c.recovery.Log("WARN", "Origin audio interrupted. Keeping video open.", "Trying the current room's audio route while continuing to record video.", cause)
+		err = c.tryAudio(source, session, order, started, false)
+		if c.retryAudio(session, err) && c.recovery.Room != nil && source.RoomID != "" && source.RoomID != "0" {
+			c.recovery.Log("WARN", "Origin audio retry failed. Refreshing the room.", "Video remains open while obtaining a fresh native audio route.", err)
+			err = c.tryAudio(source, session, order, started, true)
+		}
+	}
+	if !c.retryAudio(session, err) {
+		return err
+	}
+	c.recovery.Log("WARN", "Origin audio is unavailable. Continuing to record video and retrying audio.", "", err)
+	for delay := 10 * time.Second; ; delay = min(time.Minute, 2*delay) {
+		if waitErr := c.waitAudioRetry(session, order, delay); waitErr != nil {
+			return waitErr
+		}
+		if !c.retryAudio(session, err) {
+			return err
+		}
+		err = c.tryAudio(source, session, order, started, false)
+		if !c.retryAudio(session, err) {
+			return err
+		}
+	}
+}
+
+func (c *nativeCapture) retryAudio(session *nativeMediaSession, err error) bool {
+	if err == nil || session.ctx.Err() != nil || c.soloState() != SoloLive || !session.videoRecentlyPlayable(time.Now()) ||
+		fault.RequiresAction(err) || errors.Is(err, errNativeMediaOrderClock) || errors.Is(err, ErrRoomEnded) || errors.Is(err, ErrRoomModeChanged) {
+		return false
+	}
+	var failed *nativeTrackFailure
+	return !errors.As(err, &failed) || failed.conn != nil && !failed.conn.video
+}
+
+func (c *nativeCapture) waitAudioRetry(session *nativeMediaSession, order *nativeMediaOrder, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-session.ctx.Done():
+			return session.ctx.Err()
+		case <-timer.C:
+			return nil
+		case err := <-session.failed:
+			if !audioTrackFailed(err) {
+				return err
+			}
+		case f := <-session.events:
+			if f.video {
+				if err := order.add(f, c.queue.push); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+func (c *nativeCapture) tryAudio(current *Stream, session *nativeMediaSession, order *nativeMediaOrder, started time.Time, refresh bool) error {
+	source := *current
 	attemptStarted := time.Now()
 	ctx, cancel := context.WithTimeout(session.ctx, nativeAudioRecoveryTimeout)
 	defer cancel()
@@ -79,7 +133,7 @@ func (c *nativeCapture) tryAudio(source Stream, session *nativeMediaSession, ord
 				fresh := opened.source
 				if fresh.Alive != 1 || fresh.RoomID != source.RoomID || fresh.RoomKind != source.RoomKind ||
 					(fresh.UID != 0 && source.UID != 0 && fresh.UID != source.UID) {
-					opened.err = errors.New("native audio refresh reported a different broadcast or room mode")
+					opened.err = ErrRoomModeChanged
 				} else if fresh.native == nil || len(fresh.native.media) == 0 || len(fresh.native.cookie) == 0 {
 					opened.err = ErrOriginUnavailable
 				}
@@ -122,58 +176,55 @@ func (c *nativeCapture) tryAudio(source Stream, session *nativeMediaSession, ord
 	for {
 		select {
 		case <-ctx.Done():
-			return Stream{}, fault.Wrap("audio-only recovery did not restore synchronized audio", ctx.Err())
+			return fault.Wrap("audio-only recovery did not restore synchronized audio", ctx.Err())
 		case err := <-session.failed:
 			var failed *nativeTrackFailure
-			if refresh && errors.As(err, &failed) && failed.conn != nil && !failed.conn.video && failed.conn != replacement {
-				continue // This receiver was stopped before the room refresh.
+			if errors.As(err, &failed) && failed.conn != nil && !failed.conn.video && failed.conn != replacement {
+				continue // This receiver was stopped before this attempt.
 			}
-			return Stream{}, err
+			return err
 		case opened := <-ready:
 			replacement = opened.conn
 			if opened.err != nil {
-				return Stream{}, opened.err
+				return opened.err
 			}
 			if refresh && !session.videoRecentlyPlayable(time.Now()) {
-				return Stream{}, errors.New("video stopped arriving during the native audio refresh")
+				return errors.New("video stopped arriving during the native audio refresh")
 			}
-			// Only the original audio is already aligned. A failed replacement
-			// may have queued stale samples just before reporting its failure.
-			if err := c.drainNativeMedia(session, order, !refresh); err != nil {
-				return Stream{}, err
+			// A failed replacement may have queued stale samples.
+			if err := c.drainNativeMedia(session, order, false); err != nil {
+				return err
 			}
-			source, refreshTime = opened.source, opened.refresh
+			*current, refreshTime = opened.source, opened.refresh
 			connected = time.Now()
+			replacement.report = c.recovery.Report
 			replacement.setupStarted = connected
-			if stopTrack = session.startTrack(replacement, source.native); stopTrack == nil {
-				return Stream{}, context.Canceled
+			if stopTrack = session.startTrack(replacement, current.native); stopTrack == nil {
+				return context.Canceled
 			}
 		case frame := <-session.events:
 			if !connected.IsZero() && !frame.video {
-				delta := int32(frame.pts - order.videoPTS)
-				stamp := int64(int32(frame.pts-order.base)) * 90
-				if delta < -nativeAudioRecoveryMaxLagMS || delta > nativeAudioRecoveryMaxLeadMS ||
-					stamp <= order.audioPTS || !order.acceptsAudio(stamp, time.Unix(0, frame.received)) {
+				if !order.alignedAudio(frame) {
 					continue // Cached or out-of-epoch audio.
 				}
 				if err := order.add(frame, c.queue.push); err != nil {
-					return Stream{}, err
+					return err
 				}
 				details := fmt.Sprintf("Audio-only recovery took %s. Audio socket setup took %s. First aligned audio PTS minus video PTS: %d ms.",
-					time.Since(started).Round(time.Millisecond), (connected.Sub(attemptStarted) - refreshTime).Round(time.Millisecond), delta)
+					time.Since(started).Round(time.Millisecond), (connected.Sub(attemptStarted) - refreshTime).Round(time.Millisecond), int32(frame.pts-order.videoPTS))
 				if refresh {
 					details += fmt.Sprintf(" Native room refresh took %s.", refreshTime.Round(time.Millisecond))
 				}
 				c.recovery.Log("INFO", "Origin audio resumed",
 					details, nil)
 				replacement, stopTrack = nil, nil
-				return source, nil
+				return nil
 			}
-			if !frame.video && refresh {
+			if !frame.video {
 				continue
 			}
 			if err := order.add(frame, c.queue.push); err != nil {
-				return Stream{}, err
+				return err
 			}
 		}
 	}

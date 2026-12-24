@@ -25,6 +25,7 @@ type nativeCapture struct {
 	mu                sync.Mutex
 	nextMu            sync.Mutex
 	session           *nativeMediaSession
+	startVideoOnly    bool
 	solo              SoloSubscription
 	reconnectErr      error
 	partDone          <-chan struct{}
@@ -53,16 +54,23 @@ func newNativeCapture(parent context.Context, source Stream, recovery StreamReco
 
 func newNativeCaptureWithFallback(parent context.Context, source Stream, recovery StreamRecovery, openFallback func(context.Context, Stream) (Capture, error)) (*nativeCapture, error) {
 	ctx, cancel := context.WithCancel(parent)
-	session, err := openNativeMediaSession(ctx, source, recovery.Report)
+	// Keep the web fallback (and upgrades from it) waiting for both tracks.
+	// App-only rooms may have no alternative to an otherwise healthy video.
+	session, err := openNativeMediaSession(ctx, source, recovery.Report, source.URL() == "")
 	if err != nil {
 		cancel()
 		return nil, err
 	}
 	c := &nativeCapture{ctx: ctx, cancel: cancel, queue: newNativeFrameQueue(8 << 20), done: make(chan struct{}), recovery: recovery, session: session, openFallback: openFallback}
+	c.startVideoOnly = session.videoOnly
 	if recovery.WatchSolo != nil && !source.RoomKind.MultiGuest() {
 		c.solo = recovery.WatchSolo(parent, source)
 	}
-	recovery.Log("INFO", "Native video and audio connected (Origin requested)", session.setup, nil)
+	if session.videoOnly {
+		recovery.Log("WARN", "Origin video connected without playable audio. Recording video while waiting for audio.", session.setup, nil)
+	} else {
+		recovery.Log("INFO", "Native video and audio connected (Origin requested)", session.setup, nil)
+	}
 	go c.receive(source, session)
 	return c, nil
 }
@@ -115,6 +123,9 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 		frame, err := session.read(c.ctx)
 		audioRecoveryFailed := false
 		if err == nil {
+			if session.videoOnly && !frame.video && order.audioTime.IsZero() && !order.alignedAudio(frame) {
+				continue
+			}
 			if err = order.add(frame, c.queue.push); err == nil {
 				continue
 			}
@@ -126,7 +137,7 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 			// Room end can precede the last video packets. The remaining receiver
 			// has its own read deadline, so let it reach EOF without reopening audio.
 			continue
-		} else if c.ctx.Err() == nil && c.soloState() == SoloLive && session.canRecoverAudio(err) && !order.audioTime.IsZero() {
+		} else if c.ctx.Err() == nil && c.soloState() == SoloLive && session.canRecoverAudio(err) {
 			if err = c.recoverAudio(&source, session, order, err); err == nil {
 				continue
 			}
@@ -260,7 +271,7 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 			if resumed {
 				c.recovery.Log("INFO", "Confirmed the same room. Opening Origin media.", c.solo.returnDelay(), nil)
 			}
-			next, openErr := openNativeMediaSession(c.ctx, fresh, c.recovery.Report)
+			next, openErr := openNativeMediaSession(c.ctx, fresh, c.recovery.Report, true)
 			if openErr != nil {
 				err = reconnect.failure("media setup", openErr)
 				continue
@@ -284,7 +295,11 @@ func (c *nativeCapture) receive(source Stream, session *nativeMediaSession) {
 			}
 			return
 		}
-		c.recovery.Log("INFO", "BIGO media resumed; continuing capture", reconnect.details("restored media")+"\n"+session.setup, nil)
+		if session.videoOnly {
+			c.recovery.Log("WARN", "Origin video resumed without playable audio. Keeping the recording open.", reconnect.details("restored video")+"\n"+session.setup, nil)
+		} else {
+			c.recovery.Log("INFO", "BIGO media resumed; continuing capture", reconnect.details("restored media")+"\n"+session.setup, nil)
+		}
 	}
 }
 
@@ -376,6 +391,7 @@ func (c *nativeCapture) Next(ctx context.Context) (*CapturePart, error) {
 		}
 	}()
 	var first nativeMediaFrame
+	videoFrames := 0
 	var config nativeAudioConfig
 	videoOnly := false
 	var boundary *uint32
@@ -432,6 +448,16 @@ func (c *nativeCapture) Next(ctx context.Context) (*CapturePart, error) {
 		if err := waiting.push(f); err != nil {
 			return nil, err
 		}
+		if f.video {
+			videoFrames++
+			// A replayed keyframe may precede audio already queued for a
+			// format change. Always drain that pre-roll before deciding.
+			if c.startVideoOnly || len(c.deferred) == 0 && audioWaitExpired(first, f, videoFrames) {
+				c.startVideoOnly = false
+				videoOnly = true
+				break
+			}
+		}
 	}
 	codec, err := nativeVideoType(first.codec)
 	if err != nil {
@@ -465,6 +491,11 @@ func (c *nativeCapture) rememberVideo(f nativeMediaFrame) error {
 	}
 	if f.key {
 		c.gops = append(c.gops, nativeVideoGOP{pts: f.pts, frames: newNativeFrameQueue(256 << 10)})
+		if !c.guest {
+			// A muted host can go hours without an audio watermark. Retain
+			// only the video needed for late audio within the clock tolerance.
+			c.advancePreroll(f.pts - 10000)
+		}
 	}
 	if len(c.gops) == 0 {
 		return nil
@@ -522,8 +553,10 @@ func (c *nativeCapture) writePart(writer *io.PipeWriter, done chan struct{}, cod
 		if draining {
 			continue
 		}
+		retained := f
 		if f.video {
 			boundary, headersReady := c.videoHeaders.prepare(f)
+			retained = boundary
 			if c.guest {
 				f = boundary
 			}
@@ -569,6 +602,9 @@ func (c *nativeCapture) writePart(writer *io.PipeWriter, done chan struct{}, cod
 			}
 			// Retain a short video pre-roll rather than losing audio while
 			// waiting for another keyframe. Only video overlaps the old file.
+			if noAudio && !c.guest {
+				c.advancePreroll(f.pts)
+			}
 			tail := newNativeFrameQueue(1 << 20)
 			if err := tail.push(f); err != nil {
 				tail.close()
@@ -578,6 +614,9 @@ func (c *nativeCapture) writePart(writer *io.PipeWriter, done chan struct{}, cod
 			tail.finish(nil)
 			c.prependPreroll(tail)
 			c.reason = "Audio encoding changed; continuing in a new recording with video pre-roll"
+			if noAudio && !c.guest {
+				c.reason = "Origin audio became available. Continuing in a new file with video and audio."
+			}
 			writer.Close()
 			return
 		}
@@ -599,7 +638,7 @@ func (c *nativeCapture) writePart(writer *io.PipeWriter, done chan struct{}, cod
 			c.reconnect(err)
 			continue
 		}
-		if err := c.rememberVideo(f); err != nil {
+		if err := c.rememberVideo(retained); err != nil {
 			writer.CloseWithError(err)
 			return
 		}
@@ -626,6 +665,7 @@ func (c *nativeCapture) videoBoundary(first nativeMediaFrame, mux *nativeTSMux, 
 		queue.close()
 		return "", err
 	}
+	videoFrames := 1
 	for !mux.noAudio {
 		f, err := c.nextFrame(c.ctx)
 		if err != nil {
@@ -664,6 +704,12 @@ func (c *nativeCapture) videoBoundary(first nativeMediaFrame, mux *nativeTSMux, 
 		}
 		if f.reset || f.cut || (!f.video && int32(f.pts-first.pts) >= 0) {
 			break
+		}
+		if f.video {
+			videoFrames++
+			if !c.guest && audioWaitExpired(first, f, videoFrames) {
+				break
+			}
 		}
 	}
 	queue.finish(nil)

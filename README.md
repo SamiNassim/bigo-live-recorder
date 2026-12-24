@@ -282,6 +282,13 @@ see when it was last verified. Pausing recording does not enable extra polling.
   restarting on stale results. A confirmed offline status clears the delay
   early. A different room ID can start as soon as the old file closes.
   If the event connection drops, normal recovery applies.
+- A solo Origin recording keeps saving video while the microphone is muted
+  or the audio connection is being restored. If a stream starts without
+  playable audio and has no web fallback, the recorder starts a video-only
+  MKV. When audio arrives, it starts a new MKV with both tracks. The files
+  can overlap briefly so the new file starts on a decodable video frame.
+  If the current file already has a compatible audio track, audio resumes
+  in that file.
 - Origin repairs missing video packet timestamps before writing MKV files.
   If FFmpeg still stops while the host is away, the recorder keeps the
   partial file and listens for the host to return. It then tries to open a

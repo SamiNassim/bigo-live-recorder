@@ -11,6 +11,7 @@ import (
 const maxNativeFrameBytes = 8 << 20
 
 var errNativeAACFrame = errors.New("invalid BIGO native AAC frame")
+var errEmptyNativeAudio = errors.New("BIGO audio packet contains only empty samples")
 
 type nativePacket struct {
 	uri    uint32
@@ -204,6 +205,14 @@ func decodeNativeAudio(data []byte) ([]nativeMediaFrame, error) {
 	packet, err := parseNativeAudio(data)
 	if err != nil {
 		return nil, err
+	}
+	if packet.codec == 6 && packet.count > 0 {
+		for _, sample := range packet.samples[:packet.count] {
+			if len(sample.data) != 0 {
+				return decodeNativeAAC(packet)
+			}
+		}
+		return nil, errEmptyNativeAudio
 	}
 	return decodeNativeAAC(packet)
 }

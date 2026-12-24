@@ -262,6 +262,7 @@ type nativeMediaSession struct {
 	end          error
 	once         sync.Once
 	setup        string
+	videoOnly    bool
 	video        *nativeMediaConn
 	audioRetried bool // Owned by the capture receiver.
 	mu           sync.Mutex
@@ -401,7 +402,13 @@ func (c *nativeMediaConn) login(channel *pJoinChannelRes, owner uint32) error {
 	return c.send(uri, nativeLoginBody(channel, owner, c.video))
 }
 
-func openNativeMediaSession(parent context.Context, source Stream, report func(string, string)) (_ *nativeMediaSession, resultErr error) {
+// Bound both the frame backlog and the time spent waiting on slow video.
+// received uses the socket clock, including when a file handoff was delayed.
+func audioWaitExpired(first, current nativeMediaFrame, count int) bool {
+	return count >= 128 || first.received > 0 && current.received-first.received >= int64(6*time.Second)
+}
+
+func openNativeMediaSession(parent context.Context, source Stream, report func(string, string), allowVideoOnly bool) (_ *nativeMediaSession, resultErr error) {
 	ctx, cancel := context.WithCancel(parent)
 	channel := source.native
 	if channel == nil {
@@ -462,10 +469,15 @@ func openNativeMediaSession(parent context.Context, source Stream, report func(s
 	}
 	var first *nativeMediaFrame
 	audioReady := false
+	var audioFailure error
 	var waiting []nativeMediaFrame
+setupMedia:
 	for first == nil || !audioReady {
 		select {
 		case <-setupCtx.Done():
+			if allowVideoOnly && first != nil && parent.Err() == nil && s.videoRecentlyPlayable(time.Now()) {
+				break setupMedia
+			}
 			message := "timed out waiting for the first playable native video frame"
 			if first != nil {
 				message = "timed out waiting for native audio to start alongside the video"
@@ -475,6 +487,13 @@ func openNativeMediaSession(parent context.Context, source Stream, report func(s
 			}
 			return nil, fault.Wrap(message, setupCtx.Err())
 		case err := <-s.failed:
+			if allowVideoOnly && audioTrackFailed(err) {
+				audioFailure = err
+				if first != nil {
+					break setupMedia
+				}
+				continue
+			}
 			return nil, fault.Wrap("native stream setup failed: "+fault.Reason(err), err)
 		case f := <-s.events:
 			if f.video && f.key && first == nil {
@@ -500,17 +519,25 @@ func openNativeMediaSession(parent context.Context, source Stream, report func(s
 				}
 				waiting = append(waiting, f)
 			}
-			if len(waiting) > 128 {
+			if first != nil && !audioReady && allowVideoOnly && (audioFailure != nil || audioWaitExpired(*first, f, len(waiting))) {
+				break setupMedia
+			}
+			if !audioReady && len(waiting) > 128 {
 				return nil, fault.Wrap("native video arrived, but playable audio did not start", errors.New("BIGO native startup audio buffer exceeded 128 frames"))
 			}
 		}
 	}
-	s.waiting, s.setup = waiting, setup.details()
+	if audioFailure != nil {
+		// The capture receiver can replace just the failed socket once it
+		// has established the video clock from the buffered keyframe.
+		s.failed <- audioFailure
+	}
+	s.waiting, s.setup, s.videoOnly = waiting, setup.details(), !audioReady
 	return s, nil
 }
 
 func openNativeStreamClock(parent context.Context, source Stream, clock *nativeTSClock, report func(string, string)) (io.ReadCloser, string, error) {
-	session, err := openNativeMediaSession(parent, source, report)
+	session, err := openNativeMediaSession(parent, source, report, false)
 	if err != nil {
 		return nil, "", err
 	}
@@ -555,9 +582,11 @@ func (c *nativeMediaConn) receive(ctx context.Context, out chan<- nativeMediaFra
 	router := nativeVideoRouter{owner: c.owner}
 	track := c.track()
 	var invalidAudio error
-	lastMedia := time.Now()
+	lastActivity := time.Now()
+	lastMedia := lastActivity
+	quiet := false
 	for {
-		if err := c.SetReadDeadline(lastMedia.Add(20 * time.Second)); err != nil {
+		if err := c.SetReadDeadline(lastActivity.Add(20 * time.Second)); err != nil {
 			return fault.WithDetails(err, "could not set the native media read deadline")
 		}
 		packet, err := readNativePacket(c.Conn)
@@ -586,11 +615,20 @@ func (c *nativeMediaConn) receive(ctx context.Context, out chan<- nativeMediaFra
 			}
 		} else if !c.video && packet.uri == 2 {
 			frames, err = decodeNativeAudio(packet.data)
+			if errors.Is(err, errEmptyNativeAudio) {
+				// A muted source may keep sending correctly framed empty
+				// samples. They show socket activity, never playable media.
+				lastActivity = time.Now()
+				if !quiet && lastActivity.Sub(lastMedia) >= 20*time.Second && c.report != nil {
+					quiet = true
+					c.report("INFO", "Origin audio packets are empty. Keeping the audio connection open.")
+				}
+				continue
+			}
 			if errors.Is(err, errNativeAACFrame) {
 				invalidAudio = err
 				// Do not tear down healthy video for one bad audio sample. A
-				// continuing invalid stream still hits the media deadline, which
-				// advances only when usable audio is delivered.
+				// malformed payload does not extend the read deadline.
 			} else if err != nil {
 				return fault.Wrap("BIGO sent unreadable native audio data", err)
 			}
@@ -605,6 +643,7 @@ func (c *nativeMediaConn) receive(ctx context.Context, out chan<- nativeMediaFra
 		}
 		for _, f := range frames {
 			lastMedia = time.Now()
+			lastActivity = lastMedia
 			if !c.setupStarted.IsZero() {
 				c.lastPlayable.Store(int64(lastMedia.Sub(c.setupStarted)) + 1)
 			}
@@ -613,6 +652,10 @@ func (c *nativeMediaConn) receive(ctx context.Context, out chan<- nativeMediaFra
 			}
 			if !f.video {
 				invalidAudio = nil
+				if quiet {
+					quiet = false
+					c.report("INFO", "Origin audio samples are arriving again.")
+				}
 			}
 			select {
 			case out <- f:
