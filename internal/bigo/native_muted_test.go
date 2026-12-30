@@ -155,6 +155,14 @@ func TestNativeMutedStartAndUnmute(t *testing.T) {
 }
 
 func TestNativeAudioRetryBackoffKeepsVideoAndStopsOnVideoFailure(t *testing.T) {
+	testNativeAudioRetryBackoff(t, false)
+}
+
+func TestNativeShortLivedAudioReplacementRefreshesOnceAfterBackoff(t *testing.T) {
+	testNativeAudioRetryBackoff(t, true)
+}
+
+func testNativeAudioRetryBackoff(t *testing.T, rapid bool) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -163,6 +171,14 @@ func TestNativeAudioRetryBackoffKeepsVideoAndStopsOnVideoFailure(t *testing.T) {
 		session := &nativeMediaSession{ctx: ctx, cleanup: cancel, workers: &sync.WaitGroup{}, video: video, audio: audio,
 			events: make(chan nativeMediaFrame), failed: make(chan error, 1)}
 		c := &nativeCapture{ctx: ctx, queue: newNativeFrameQueue(4096)}
+		var refreshes []time.Duration
+		if rapid {
+			session.audioRetried = true
+			c.recovery.Room = func(context.Context, Stream) (Stream, error) {
+				refreshes = append(refreshes, time.Since(audio.setupStarted))
+				return Stream{}, ErrOriginUnavailable
+			}
+		}
 		defer c.queue.close()
 		var order nativeMediaOrder
 		defer order.close()
@@ -178,7 +194,7 @@ func TestNativeAudioRetryBackoffKeepsVideoAndStopsOnVideoFailure(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
 			// A route with no endpoints fails without touching the network.
-			source := Stream{native: &pJoinChannelRes{}}
+			source := Stream{RoomID: "42", native: &pJoinChannelRes{}}
 			done <- c.recoverAudio(&source, session, &order, audio.trackFailure(video, io.ErrUnexpectedEOF))
 		}()
 		for i := 1; i <= 130; i++ {
@@ -194,6 +210,9 @@ func TestNativeAudioRetryBackoffKeepsVideoAndStopsOnVideoFailure(t *testing.T) {
 		session.failed <- lost
 		if err := <-done; err != lost {
 			t.Fatal("did not escalate the video failure", err)
+		}
+		if rapid && (len(refreshes) != 1 || refreshes[0] != 10*time.Second) {
+			t.Fatalf("want one room refresh after the first backoff, got %v", refreshes)
 		}
 		c.queue.finish(nil)
 		for range 132 {

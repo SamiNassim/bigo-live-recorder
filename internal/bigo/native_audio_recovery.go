@@ -41,8 +41,8 @@ func (o *nativeMediaOrder) alignedAudio(f nativeMediaFrame) bool {
 }
 
 // Keep the video socket and clock while the audio track is unavailable.
-// Only the first pair of attempts may refresh the room. Further attempts
-// reuse the media route without polling presence or looking up playback.
+// Allow one same-room refresh per interruption. A short-lived replacement
+// delays the first attempt but still needs a way to replace a stale route.
 func (c *nativeCapture) recoverAudio(source *Stream, session *nativeMediaSession, order *nativeMediaOrder, cause error) error {
 	started := time.Now()
 	if err := c.drainNativeMedia(session, order, true); err != nil {
@@ -51,14 +51,20 @@ func (c *nativeCapture) recoverAudio(source *Stream, session *nativeMediaSession
 	var failed *nativeTrackFailure
 	rapid := session.audioRetried && errors.As(cause, &failed) && failed.at.Sub(failed.conn.setupStarted) < 2*nativeAudioRecoveryTimeout
 	session.audioRetried = true
+	allowRefresh := c.recovery.Room != nil && source.RoomID != "" && source.RoomID != "0"
+	tryRoute := func() error {
+		err := c.tryAudio(source, session, order, started, false)
+		if !allowRefresh || !c.retryAudio(session, err) {
+			return err
+		}
+		allowRefresh = false
+		c.recovery.Log("WARN", "Origin audio retry failed. Refreshing the room.", "Video remains open while obtaining a fresh native audio route.", err)
+		return c.tryAudio(source, session, order, started, true)
+	}
 	err := cause
 	if !rapid {
 		c.recovery.Log("WARN", "Origin audio interrupted. Keeping video open.", "Trying the current room's audio route while continuing to record video.", cause)
-		err = c.tryAudio(source, session, order, started, false)
-		if c.retryAudio(session, err) && c.recovery.Room != nil && source.RoomID != "" && source.RoomID != "0" {
-			c.recovery.Log("WARN", "Origin audio retry failed. Refreshing the room.", "Video remains open while obtaining a fresh native audio route.", err)
-			err = c.tryAudio(source, session, order, started, true)
-		}
+		err = tryRoute()
 	}
 	if !c.retryAudio(session, err) {
 		return err
@@ -71,7 +77,7 @@ func (c *nativeCapture) recoverAudio(source *Stream, session *nativeMediaSession
 		if !c.retryAudio(session, err) {
 			return err
 		}
-		err = c.tryAudio(source, session, order, started, false)
+		err = tryRoute()
 		if !c.retryAudio(session, err) {
 			return err
 		}
