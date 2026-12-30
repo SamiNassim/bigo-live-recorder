@@ -142,6 +142,13 @@ The same cookie works for native notifications, polling, and recording. There is
 no second session to capture. If BIGO expires or revokes your sign-in, repeat these
 steps to replace the cookie.
 
+When the listener connects or reconnects, it asks BIGO for current notification
+servers using a temporary visitor ticket. BIGO normally includes this ticket
+with your sign-in response. If both the ticket and server list are missing,
+the recorder requests a visitor ticket anonymously. You still need only one
+account. The recorder uses your signed-in account for live notifications and
+never saves the visitor ticket.
+
 ## Use a proxy
 
 Proxy support is optional and disabled by default. If your network requires a
@@ -411,6 +418,12 @@ The old automatic-deletion option is removed. Existing recordings are not change
   A yellow status means it is connecting, retrying, or not fully ready. Make sure
   BIGO live notifications are enabled and close other listeners or BIGO browser
   tabs using the same account. Check **Logs** if it keeps retrying.
+- **Notification servers time out while streams still play:** playback and live
+  alerts use separate connections. The recorder refreshes the server list on
+  each retry and tries built-in addresses if discovery fails. Check **Logs**
+  for connection details. If you use a proxy, make sure it allows the native
+  TCP connections. Live starts can be missed until the listener reconnects.
+  **Enable polling backup** is optional and stays off unless you select it.
 - **A streamer is live but nothing records:** check that neither monitoring nor
   recording is paused, and that FFmpeg is ready. Check **Logs** for playback errors.
   A valid account does not guarantee a playback URL or access to private/paid rooms.

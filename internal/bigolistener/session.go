@@ -18,22 +18,30 @@ type Session struct {
 	Cookie         []byte
 	DeviceID       string
 	LinkdAddresses []string
+	Visitor        RoutingVisitor
 }
 
-// LinkdAddresses prefers provider-advertised routes and retains known native
-// routes as fallback. The current web bootstrap often returns an empty list.
-// These are routing hints, not captured account/session credentials.
-func LinkdAddresses(advertised []string) []string {
-	candidates := append(append([]string(nil), advertised...),
-		"164.90.67.6:54953", "164.90.64.60:1299")
-	result := make([]string, 0, len(candidates))
+// LinkdAddresses tries the web response first, then current native routes.
+// Retain the original hints for regions where discovery is unavailable.
+func LinkdAddresses(advertised []string, discovered ...string) []string {
+	// Reserve time in the connection deadline for the fallback addresses.
+	const maxRoutes = 12
+	result := make([]string, 0, maxRoutes+2)
 	seen := make(map[string]bool)
-	for _, candidate := range candidates {
-		if address, err := parseLinkdAddress(candidate); err == nil && !seen[address] {
-			seen[address] = true
-			result = append(result, address)
+	add := func(candidates []string, limit int) {
+		for _, candidate := range candidates {
+			if len(result) >= limit {
+				break
+			}
+			if address, err := parseLinkdAddress(candidate); err == nil && !seen[address] {
+				seen[address] = true
+				result = append(result, address)
+			}
 		}
 	}
+	add(advertised, maxRoutes)
+	add(discovered, maxRoutes)
+	add([]string{"164.90.67.6:54953", "164.90.64.60:1299"}, maxRoutes+2)
 	return result
 }
 

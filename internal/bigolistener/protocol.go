@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"bigo-live-recorder/internal/fault"
 	"bigo-live-recorder/internal/network"
 )
 
@@ -392,25 +393,57 @@ func dialLinkd(ctx context.Context, session Session, dial func(context.Context, 
 		return nil, "", err
 	}
 	var failures []string
-	for _, rawAddress := range session.LinkdAddresses {
+	restricted := false
+	for i, rawAddress := range session.LinkdAddresses {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 		address, err := parseLinkdAddress(rawAddress)
 		if err != nil {
 			failures = append(failures, err.Error())
 			continue
 		}
-		client, err := dial(ctx, address, session)
+		// Share the setup deadline across hosts. A few stale routes must
+		// not consume the entire retry window before failover can run.
+		attempt, cancel := context.WithTimeout(ctx, linkdAttemptTimeout(ctx, len(session.LinkdAddresses)-i))
+		client, err := dial(attempt, address, session)
+		cancel()
 		if err == nil {
 			return client, address, nil
 		}
-		if errors.Is(err, errProtocolRejected) && !errors.Is(err, errLinkdIPRestricted) {
+		if errors.Is(err, errLinkdIPRestricted) {
+			restricted = true
+		} else if errors.Is(err, errProtocolRejected) {
 			return nil, "", err
 		}
 		failures = append(failures, address+": "+err.Error())
 	}
-	return nil, "", fmt.Errorf("connect BIGO Linkd: %s", strings.Join(failures, "; "))
+	err := fmt.Errorf("connect BIGO Linkd: %s", strings.Join(failures, "; "))
+	if !restricted {
+		// The set of servers can change on each retry. Keep the warning
+		// stable and the per-address failures in the diagnostic details.
+		err = fault.Wrap("could not connect to any BIGO notification server", err)
+	}
+	return nil, "", err
+}
+
+func linkdAttemptTimeout(ctx context.Context, remaining int) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		return min(linkdIOTimeout, max(2*time.Second, time.Until(deadline)/time.Duration(remaining)))
+	}
+	return linkdIOTimeout
 }
 
 func dialOneLinkd(ctx context.Context, address string, session Session) (*linkdClient, error) {
+	return dialNative(ctx, address, func(c *linkdClient) error {
+		c.session = session
+		return c.login(ctx)
+	})
+}
+
+// The route service and Linkd share a transport but use different requests
+// and identities. Cancellation covers both the exchange and setup.
+func dialNative(ctx context.Context, address string, setup func(*linkdClient) error) (*linkdClient, error) {
 	dialer := &net.Dialer{Timeout: linkdIOTimeout, KeepAlive: 30 * time.Second}
 	conn, err := network.DialContext(ctx, "tcp", address, dialer)
 	if err != nil {
@@ -453,9 +486,8 @@ func dialOneLinkd(ctx context.Context, address string, session Session) (*linkdC
 		sendCipher: sendCipher,
 		recvCipher: recvCipher,
 		seq:        uint32(time.Now().UnixNano()),
-		session:    session,
 	}
-	if err := client.login(ctx); err != nil {
+	if err := setup(client); err != nil {
 		return nil, err
 	}
 	if !stopContextClose() {

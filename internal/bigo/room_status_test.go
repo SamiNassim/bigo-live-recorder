@@ -22,8 +22,8 @@ import (
 
 const statusFixtureRoom = "8589934634"
 
-func statusFixtureVisitor() roomVisitor {
-	return roomVisitor{UID: json.RawMessage(`"900000001"`), Username: "0", Token: "synthetic-visitor###VER2", DeviceID: "synthetic-device"}
+func statusFixtureVisitor() webIdentity {
+	return webIdentity{UID: json.RawMessage(`"900000001"`), Username: "0", Token: "synthetic-visitor###VER2", DeviceID: "synthetic-device"}
 }
 
 // The peer performs the actual challenge/login/join exchange over a local

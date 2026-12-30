@@ -61,31 +61,23 @@ func (c *Client) watchRoom(ctx context.Context, source Stream, notify func(SoloS
 	return ctx.Err()
 }
 
-type roomVisitor struct {
-	UID      json.RawMessage `json:"userId"`
-	Username string          `json:"userName"`
-	Token    string          `json:"uidToken"`
-	DeviceID string          `json:"deviceId"`
-	ClientIP string          `json:"clientIp"`
-}
-
-func (c *Client) roomVisitor(ctx context.Context) (roomVisitor, error) {
+func (c *Client) roomVisitor(ctx context.Context) (webIdentity, error) {
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		return roomVisitor{}, err
+		return webIdentity{}, err
 	}
 	device := hex.EncodeToString(random[:])
 	var response struct {
 		Code int         `json:"code"`
-		Data roomVisitor `json:"data"`
+		Data webIdentity `json:"data"`
 	}
 	if err := c.requestWithLogin(ctx, http.MethodPost, "/studio/getWebSocketLink", url.Values{"deviceId": {device}}, &response, false); err != nil {
-		return roomVisitor{}, err
+		return webIdentity{}, err
 	}
 	v := response.Data
 	uid, err := strconv.ParseUint(roomStatusText(v.UID), 10, 32)
 	if response.Code != 0 || err != nil || uid == 0 || v.Token == "" || v.DeviceID == "" {
-		return roomVisitor{}, errors.New("BIGO did not issue a room-event visitor ticket")
+		return webIdentity{}, errors.New("BIGO did not issue a room-event visitor ticket")
 	}
 	if v.Username == "" {
 		v.Username = "0"
@@ -174,7 +166,7 @@ func sendRoomStatus(ws *websocket.Conn, uri int, body any) error {
 	return websocket.Message.Send(ws, strconv.Itoa(uri)+string(data))
 }
 
-func receiveRoomStatus(ctx context.Context, ws *websocket.Conn, visitor roomVisitor, room string, notify func(SoloStatus)) error {
+func receiveRoomStatus(ctx context.Context, ws *websocket.Conn, visitor webIdentity, room string, notify func(SoloStatus)) error {
 	ws.MaxPayloadBytes = 1 << 20
 	stop := context.AfterFunc(ctx, func() { ws.Close() })
 	defer stop()

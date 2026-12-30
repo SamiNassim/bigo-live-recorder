@@ -340,7 +340,7 @@ func (e *Engine) messagingSession(ctx context.Context, deviceID string) (bigolis
 	}
 	return bigolistener.Session{
 		UID: credentials.UID, Username: credentials.Username, Cookie: credentials.Cookie,
-		DeviceID: credentials.DeviceID, LinkdAddresses: bigolistener.LinkdAddresses(credentials.Addresses),
+		DeviceID: credentials.DeviceID, LinkdAddresses: credentials.Addresses, Visitor: credentials.Visitor,
 	}, nil
 }
 
